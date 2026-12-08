@@ -6,6 +6,7 @@ import {
 import { Theme, type Message, type SessionMetaPage, type Settings } from '@chatbox/core'
 import { tool } from 'ai'
 import { z } from 'zod'
+import { findLiteralSearchMatch, normalizeSessionSearchText } from '../services/native-session-search'
 import { throwIfWorkAborted } from './abort'
 
 export interface MobileProductInfoHost {
@@ -132,6 +133,12 @@ const searchCursorSchema = z
     cursor: rowCursorSchema.optional(),
     revision: z.number().int().nonnegative().optional(),
     offset: z.number().int().min(0).max(50),
+    /** Last row inspected when the cursor was issued; a recovery anchor. */
+    checkpointMessageId: z.string().nullable().optional(),
+    /** First row that the offset points at in the page represented by offset. */
+    resumeMessageId: z.string().nullable().optional(),
+    /** Absolute forward-stream rows already passed for this session scan. */
+    skipRows: z.number().int().nonnegative().optional(),
   })
   .strict()
 type SearchCursor = z.infer<typeof searchCursorSchema>
@@ -145,6 +152,64 @@ function decodeCursor(value: string): unknown {
 function integer(value: string, max = 10_000_000) {
   if (!/^\d+$/.test(value) || Number(value) > max) throw new Error('Invalid pagination argument')
   return Number(value)
+}
+
+/**
+ * Mutation can remove the exact transcript edge carried by a cursor. Prefer
+ * the next unprocessed identity recorded when the cursor was issued, then the
+ * last inspected checkpoint, and only then a head page. This keeps a resumed
+ * search moving after rename/edit/delete without relying on revision fences.
+ */
+async function recoverSearchPage(
+  host: MobileProductInfoHost,
+  sessionId: string,
+  position: SearchCursor,
+  signal: AbortSignal
+): Promise<{ page: SessionTranscriptPage | null; startIndex: number }> {
+  throwIfWorkAborted(signal)
+  const resumeMessageId = position.resumeMessageId
+  if (resumeMessageId) {
+    try {
+      const page = await host.readChatPage({
+        sessionId,
+        limit: 50,
+        origin: { messageId: resumeMessageId },
+      })
+      if (page?.messages[0]?.messageId === resumeMessageId) return { page, startIndex: 0 }
+    } catch {
+      // The resume row may have been deleted; try the preceding checkpoint.
+    }
+  }
+  const checkpointMessageId = position.checkpointMessageId
+  if (checkpointMessageId && position.cursor) {
+    try {
+      const page = await host.readChatPage({
+        sessionId,
+        limit: 50,
+        cursor: { ...position.cursor, revision: 0, messageId: checkpointMessageId },
+      })
+      if (page) return { page, startIndex: 0 }
+    } catch {
+      // Fall through to a fresh head read.
+    }
+  }
+  const skipRows = position.skipRows ?? 0
+  if (skipRows > 0) {
+    let request: SessionTranscriptRequest = { sessionId, limit: 50, origin: 'head' }
+    let skippedRows = 0
+    for (let pages = 0; pages < 200; pages++) {
+      const page = await host.readChatPage(request)
+      if (!page) return { page: null, startIndex: 0 }
+      if (skippedRows + page.messages.length > skipRows) {
+        return { page, startIndex: Math.max(0, skipRows - skippedRows) }
+      }
+      skippedRows += page.messages.length
+      if (!page.newer) return { page, startIndex: page.messages.length }
+      request = { sessionId, limit: 50, cursor: { ...page.newer, revision: 0 } }
+    }
+  }
+  const page = await host.readChatPage({ sessionId, limit: 50, origin: 'head' })
+  return { page, startIndex: 0 }
 }
 
 export function buildMobileProductInfoTool(host: MobileProductInfoHost, signal: AbortSignal, sessionId?: string) {
@@ -247,7 +312,11 @@ export function buildMobileProductInfoTool(host: MobileProductInfoHost, signal: 
           const cursor = flags.has('--cursor') ? rowCursorSchema.parse(decodeCursor(flags.get('--cursor')!)) : undefined
           if (cursor && (cursor.sessionId !== target || cursor.limit !== limit || cursor.direction !== 'before'))
             throw new Error('Invalid read cursor')
-          const page = await host.readChatPage({ sessionId: target, limit, origin: 'tail', cursor })
+          const page = await host.readChatPage(
+            cursor
+              ? { sessionId: target, limit, cursor: { ...cursor, revision: 0 } }
+              : { sessionId: target, limit, origin: 'tail' as const }
+          )
           throwIfWorkAborted(currentSignal)
           if (!page) return { error: 'Conversation not found.' }
           return {
@@ -263,21 +332,43 @@ export function buildMobileProductInfoTool(host: MobileProductInfoHost, signal: 
         let position: SearchCursor = flags.has('--cursor')
           ? searchCursorSchema.parse(decodeCursor(flags.get('--cursor')!))
           : { version: 1, query: target, archived, sessionIndex: 0, offset: 0 }
-        if (position.query !== target || position.archived !== archived) throw new Error('Invalid search cursor')
+        if (
+          normalizeSessionSearchText(position.query) !== normalizeSessionSearchText(target) ||
+          position.archived !== archived ||
+          (position.sessionId && position.cursor && position.cursor.sessionId !== position.sessionId)
+        )
+          throw new Error('Invalid search cursor scope')
         const hits: Array<ReturnType<typeof compactMessage> & { sessionId: string; sessionName: string }> = []
         for (let scanned = 0; scanned < 20; scanned++) {
           throwIfWorkAborted(currentSignal)
           const chats = await host.listChats(position.sessionIndex, 1, archived)
           const chat = chats.items[0]
           if (!chat) return { hits, nextCursor: null, hasMore: false, archived }
-          if (position.sessionId && position.sessionId !== chat.id) throw new Error('Search list changed')
-          const page = await host.readChatPage({
-            sessionId: chat.id,
-            limit: 50,
-            origin: 'head',
-            cursor: position.cursor,
-            expectedRevision: position.revision,
-          })
+          if (
+            (position.sessionId && position.sessionId !== chat.id) ||
+            (position.cursor && position.cursor.sessionId !== chat.id)
+          )
+            throw new Error('Invalid search cursor session scope')
+          // Search cursors are identity/order continuation hints, not optimistic
+          // revision fences. A rename or an edit/delete can advance the row
+          // revision between tool calls; the stable thread/message anchor is
+          // still used to continue without rereading the whole history.
+          const continuationCursor = position.cursor
+            ? ({ ...position.cursor, revision: 0 } satisfies typeof position.cursor)
+            : undefined
+          let page: SessionTranscriptPage | null
+          let loopStartIndex = position.offset
+          try {
+            page = await host.readChatPage(
+              continuationCursor
+                ? { sessionId: chat.id, limit: 50, cursor: continuationCursor }
+                : { sessionId: chat.id, limit: 50, origin: 'head' as const }
+            )
+          } catch {
+            const recovered = await recoverSearchPage(host, chat.id, position, currentSignal)
+            page = recovered.page
+            loopStartIndex = recovered.startIndex
+          }
           throwIfWorkAborted(currentSignal)
           let following: SearchCursor | null = page?.newer
             ? {
@@ -289,26 +380,52 @@ export function buildMobileProductInfoTool(host: MobileProductInfoHost, signal: 
                 cursor: rowCursorSchema.parse(page.newer),
                 revision: page.revision,
                 offset: 0,
+                skipRows: (position.skipRows ?? 0) + page.messages.length,
               }
             : chats.nextCursor === null
               ? null
-              : { version: 1, query: target, archived, sessionIndex: chats.nextCursor, offset: 0 }
-          for (let index = position.offset; page && index < page.messages.length; index++) {
+              : {
+                  version: 1,
+                  query: target,
+                  archived,
+                  sessionIndex: chats.nextCursor,
+                  offset: 0,
+                  skipRows: position.skipRows ?? 0,
+                }
+          for (let index = loopStartIndex; page && index < page.messages.length; index++) {
             const row = page.messages[index]
             if (!readable(row.message)) continue
             const fullText = row.message.contentParts
               .filter((part) => part.type === 'text')
               .map((part) => part.text)
               .join('\n')
-            if (!fullText.toLocaleLowerCase().includes(target.toLocaleLowerCase())) continue
+            if (findLiteralSearchMatch(fullText, target) === undefined) continue
             hits.push({
               sessionId: chat.id,
               sessionName: chat.name.slice(0, 200),
               ...compactMessage(row.message, row.threadId),
             })
             if (hits.length === limit) {
-              if (index + 1 < page.messages.length)
-                following = { ...position, sessionId: chat.id, revision: page.revision, offset: index + 1 }
+              const nextIndex = index + 1
+              const nextSkipRows = (position.skipRows ?? 0) + (nextIndex - loopStartIndex)
+              const checkpointMessageId = page.messages[index].messageId
+              if (nextIndex < page.messages.length) {
+                following = {
+                  ...position,
+                  query: target,
+                  archived,
+                  sessionId: chat.id,
+                  revision: page.revision,
+                  offset: nextIndex,
+                  checkpointMessageId,
+                  resumeMessageId: page.messages[nextIndex].messageId,
+                  skipRows: nextSkipRows,
+                }
+              } else if (following) {
+                following.skipRows = nextSkipRows
+                following.checkpointMessageId = checkpointMessageId
+                following.resumeMessageId = null
+              }
               return {
                 hits,
                 nextCursor: following ? encodeCursor(following) : null,
@@ -316,6 +433,9 @@ export function buildMobileProductInfoTool(host: MobileProductInfoHost, signal: 
                 archived,
               }
             }
+          }
+          if (following && page) {
+            following.skipRows = (position.skipRows ?? 0) + page.messages.length - loopStartIndex
           }
           if (!following) return { hits, nextCursor: null, hasMore: false, archived }
           position = following

@@ -1,7 +1,8 @@
-import { escapeSearchInput } from '@shared/services/native-session-search'
+import { findLiteralSearchLocation } from '@shared/services/native-session-search'
 import { getMessageText } from '@shared/utils/message'
 import type { SessionSearchRepositoryPort, SessionSearchWindowRequest } from '../../ports/session-search-source'
 import { SessionRowConflictError } from '../../ports/session-row-store'
+import type { SessionTranscriptPage } from '../../ports/session-transcript-source'
 import { isActionAvailableInMode, resolveSessionMode } from '../../session/mode-policy'
 import type { Message, SessionHeader, SessionMetaPage } from '../../types'
 
@@ -68,17 +69,32 @@ export class SessionSearchService {
     })
     checkAborted(options.signal)
     if (!normalizedQuery) return snapshot()
-    const terms = options.matchAllTerms ? normalizedQuery.split(/\s+/) : [normalizedQuery]
-    const [firstMatcher, ...otherMatchers] = terms.map((term) => new RegExp(escapeSearchInput(term), 'i'))
-    const findMatch = (value: string): number | undefined => {
-      const index = value.search(firstMatcher)
-      if (index >= 0 && otherMatchers.every((matcher) => matcher.test(value))) return index
-    }
+    const locateMatch = (value: string) =>
+      findLiteralSearchLocation(value, normalizedQuery, Boolean(options.matchAllTerms))
     options.onProgress?.(snapshot())
 
     const searchSession = async (sessionId: string): Promise<void> => {
+      const sessionLimit = Math.max(0, limit - hits.length)
+      if (sessionLimit === 0) return
       for (let attempt = 0; attempt < 2; attempt++) {
-        const pending: SessionSearchHit[] = []
+        const accepted: SessionSearchHit[] = []
+        const provisional: SessionSearchHit[] = []
+        const scan: {
+          request: SessionSearchWindowRequest
+          page: SessionTranscriptPage | null
+          header: SessionHeader | null
+          index: number
+          previousCursorKey: string | undefined
+          exhausted: boolean
+        } = {
+          request: { sessionId, signal: options.signal },
+          page: null,
+          header: null,
+          index: -1,
+          previousCursorKey: undefined,
+          exhausted: false,
+        }
+        const publish = () => options.onProgress?.(snapshot([...accepted, ...provisional]))
         try {
           checkAborted(options.signal)
           const initial = await this.sessions.readSessionSearchCandidates({
@@ -104,103 +120,144 @@ export class SessionSearchService {
             if (message.id === options.excludeMessageId) return
             if (!visible(message.role, Boolean(message.backgroundTask), header)) return
             const text = getMessageText(message)
-            const match = findMatch(text)
-            if (match !== undefined)
+            const location = locateMatch(text)
+            if (location)
               return {
                 sessionId,
                 sessionName: header.name,
                 messageId: message.id,
-                preview: previewAt(text, match),
+                preview: previewAt(location.text, location.index),
               }
           }
-          const full = () => hits.length + pending.length >= limit
-          const titleMatch = options.includeSessionTitle === false ? undefined : findMatch(initial.current.header.name)
-          if (titleMatch !== undefined)
-            pending.push({
+          const titleLocation =
+            options.includeSessionTitle === false ? undefined : locateMatch(initial.current.header.name)
+          if (titleLocation)
+            provisional.push({
               sessionId,
               sessionName: initial.current.header.name,
-              preview: previewAt(initial.current.header.name, titleMatch),
+              preview: previewAt(titleLocation.text, titleLocation.index),
             })
-          let request: SessionSearchWindowRequest = { sessionId, signal: options.signal }
-          let previousCursor: string | undefined
-          while (!full()) {
-            checkAborted(options.signal)
-            const batch = await this.sessions.readSessionSearchWindow(request)
-            checkAborted(options.signal)
-            if (!batch?.page) throw new Error('Conversation disappeared while searching')
-            const window = batch.page
-            for (let index = window.messages.length - 1; index >= 0 && !full(); index--) {
-              const hit = matchMessage(window.messages[index].message, batch.current.header)
-              if (hit && !pending.some((candidate) => candidate.messageId === hit.messageId)) pending.push(hit)
-              if (index % 50 === 0) {
-                options.onProgress?.(snapshot(pending))
-                await this.yieldControl()
+
+          // Scan newest-to-oldest while retaining the exact page position. A
+          // provisional quota may contain candidates that fail final recheck;
+          // later rounds resume at the next older row instead of returning an
+          // underfilled page or skipping the remainder of the current page.
+          const collectProvisional = async (): Promise<void> => {
+            while (!scan.exhausted && accepted.length + provisional.length < sessionLimit) {
+              checkAborted(options.signal)
+              if (!scan.page) {
+                const batch = await this.sessions.readSessionSearchWindow(scan.request)
                 checkAborted(options.signal)
+                if (!batch?.page) throw new Error('Conversation disappeared while searching')
+                scan.page = batch.page
+                scan.header = batch.current.header
+                scan.index = scan.page.messages.length - 1
               }
+              const page = scan.page
+              const header = scan.header as SessionHeader
+              while (scan.index >= 0 && accepted.length + provisional.length < sessionLimit) {
+                const row = page.messages[scan.index--]
+                const hit = matchMessage(row.message, header)
+                if (
+                  hit &&
+                  !provisional.some((candidate) => candidate.messageId && candidate.messageId === hit.messageId)
+                )
+                  provisional.push(hit)
+              }
+              if (scan.index >= 0) break
+
+              publish()
+              await this.yieldControl()
+              checkAborted(options.signal)
+
+              if (!page.older) {
+                scan.exhausted = true
+                break
+              }
+              const { threadId, threadOrder, messageId, direction } = page.older
+              const cursorKey = JSON.stringify([threadId, threadOrder, messageId, direction])
+              if (cursorKey === scan.previousCursorKey) {
+                throw new Error('Message search cursor did not advance')
+              }
+              scan.previousCursorKey = cursorKey
+              scan.request = { sessionId, cursor: page.older, signal: options.signal }
+              scan.page = null
+              scan.header = null
+              await this.yieldControl()
+              checkAborted(options.signal)
             }
-            if (full() || !window.older) break
-            const { threadId, threadOrder, messageId, direction } = window.older
-            const cursorKey = JSON.stringify([threadId, threadOrder, messageId, direction])
-            if (cursorKey === previousCursor) throw new Error('Message search cursor did not advance')
-            previousCursor = cursorKey
-            request = { sessionId, cursor: window.older, signal: options.signal }
-            await this.yieldControl()
           }
+
           // Recheck bodies one at a time so even a page of oversized matches cannot
           // retain an unbounded body batch or hold the command queue for the scan.
-          const checked: Array<{
-            hit: SessionSearchHit
-            role: Message['role']
-            hasBackgroundTask: boolean
-          }> = []
-          for (const candidate of pending) {
-            if (!candidate.messageId) continue
-            checkAborted(options.signal)
-            const batch = await this.sessions.readSessionSearchWindow({
+          const validateProvisional = async (candidates: readonly SessionSearchHit[]): Promise<SessionSearchHit[]> => {
+            const checked: Array<{
+              hit: SessionSearchHit
+              role: Message['role']
+              hasBackgroundTask: boolean
+            }> = []
+            for (const candidate of candidates) {
+              if (!candidate.messageId) continue
+              checkAborted(options.signal)
+              const batch = await this.sessions.readSessionSearchWindow({
+                sessionId,
+                messageId: candidate.messageId,
+                signal: options.signal,
+              })
+              checkAborted(options.signal)
+              const message = batch?.page?.messages.find((row) => row.messageId === candidate.messageId)?.message
+              if (message && batch) {
+                const hit = matchMessage(message, batch.current.header)
+                if (hit) checked.push({ hit, role: message.role, hasBackgroundTask: Boolean(message.backgroundTask) })
+              }
+              await this.yieldControl()
+              checkAborted(options.signal)
+            }
+            const final = await this.sessions.readSessionSearchCandidates({
               sessionId,
-              messageId: candidate.messageId,
+              messageIds: checked.map(({ hit }) => hit.messageId!),
               signal: options.signal,
             })
             checkAborted(options.signal)
-            const message = batch?.page?.messages.find((row) => row.messageId === candidate.messageId)?.message
-            if (message && batch) {
-              const hit = matchMessage(message, batch.current.header)
-              if (hit) checked.push({ hit, role: message.role, hasBackgroundTask: Boolean(message.backgroundTask) })
+            if (!final) throw new Error('Conversation disappeared while searching')
+
+            const confirmed: SessionSearchHit[] = []
+            if (candidates.some((candidate) => candidate.messageId === undefined)) {
+              const title = locateMatch(final.current.header.name)
+              if (title)
+                confirmed.push({
+                  sessionId,
+                  sessionName: final.current.header.name,
+                  preview: previewAt(title.text, title.index),
+                })
             }
-            await this.yieldControl()
+            const selected = new Set(final.selectedMessageIds)
+            for (const candidate of checked) {
+              if (
+                selected.has(candidate.hit.messageId!) &&
+                visible(candidate.role, candidate.hasBackgroundTask, final.current.header)
+              )
+                confirmed.push({ ...candidate.hit, sessionName: final.current.header.name })
+            }
+            return confirmed
           }
-          const final = await this.sessions.readSessionSearchCandidates({
-            sessionId,
-            messageIds: checked.map(({ hit }) => hit.messageId!),
-            signal: options.signal,
-          })
-          checkAborted(options.signal)
-          if (!final) throw new Error('Conversation disappeared while searching')
-          const hadTitle = pending.some((hit) => hit.messageId === undefined)
-          pending.length = 0
-          const finalTitle = hadTitle ? findMatch(final.current.header.name) : undefined
-          if (finalTitle !== undefined)
-            pending.push({
-              sessionId,
-              sessionName: final.current.header.name,
-              preview: previewAt(final.current.header.name, finalTitle),
-            })
-          const selected = new Set(final.selectedMessageIds)
-          for (const candidate of checked) {
-            if (
-              selected.has(candidate.hit.messageId!) &&
-              visible(candidate.role, candidate.hasBackgroundTask, final.current.header)
-            )
-              pending.push({ ...candidate.hit, sessionName: final.current.header.name })
+
+          while (accepted.length < sessionLimit) {
+            await collectProvisional()
+            if (provisional.length === 0) break
+            const confirmed = await validateProvisional(provisional)
+            provisional.length = 0
+            accepted.push(...confirmed)
+            publish()
           }
-          hits.push(...pending)
+          hits.push(...accepted.slice(0, sessionLimit))
           options.onProgress?.(snapshot())
           return
         } catch (error) {
           checkAborted(options.signal)
           // A changed selected anchor or an external writer may invalidate a
           // batch. Retry once, discarding this session's provisional results.
-          options.onProgress?.(snapshot())
+          publish()
           if (error instanceof SessionRowConflictError && attempt === 0) continue
           failedSessionIds.add(sessionId)
           options.onProgress?.(snapshot())

@@ -69,7 +69,7 @@ export function validateTranscriptRequest(request: SessionTranscriptRequest): vo
       !Number.isSafeInteger(cursor.threadOrder) ||
       cursor.threadOrder < -1 ||
       !Number.isSafeInteger(cursor.revision) ||
-      cursor.revision < 1 ||
+      cursor.revision < 0 ||
       (cursor.direction !== 'before' && cursor.direction !== 'after') ||
       (cursor.messageId !== null && !cursor.messageId) ||
       (expectedRevision !== undefined && cursor.revision !== expectedRevision))
@@ -94,7 +94,9 @@ export function assertTranscriptRevision(
   revision: number | null
 ): void {
   const expected = request.expectedRevision ?? request.cursor?.revision
-  if (expected !== undefined && expected !== revision)
+  // A zero revision is an explicit identity-only continuation hint. Callers
+  // that need optimistic concurrency pass a positive revision (or expectedRevision).
+  if (expected !== undefined && expected > 0 && expected !== revision)
     throw new SessionRowConflictError(request.sessionId, expected, revision)
 }
 

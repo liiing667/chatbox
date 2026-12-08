@@ -49,6 +49,47 @@ export function escapeSearchInput(input: string): string {
 }
 
 /**
+ * Searchable text uses NFC so visually identical NFD input (for example
+ * `e\u0301`) and NFC stored text (`\u00e9`) produce the same literal hit.
+ * Compatibility normalization is intentionally not used: punctuation and
+ * distinct characters must remain literal.
+ */
+export function normalizeSessionSearchText(value: string): string {
+  return value.normalize('NFC')
+}
+
+export interface LiteralSearchLocation {
+  /** Index in the NFC-normalized haystack used for the match. */
+  index: number
+  /** NFC-normalized haystack; previews should slice this projection. */
+  text: string
+}
+
+/**
+ * Case-insensitive literal substring search. Query metacharacters are escaped,
+ * so punctuation matches literally and no word boundaries are added; this keeps
+ * both whole-word and in-word substring matches.
+ */
+export function findLiteralSearchLocation(
+  value: string,
+  query: string,
+  matchAllTerms = false
+): LiteralSearchLocation | undefined {
+  const text = normalizeSessionSearchText(value)
+  const normalizedQuery = normalizeSessionSearchText(query.trim())
+  if (!normalizedQuery) return undefined
+  const terms = matchAllTerms ? normalizedQuery.split(/\s+/) : [normalizedQuery]
+  const [firstMatcher, ...otherMatchers] = terms.map((term) => new RegExp(escapeSearchInput(term), 'i'))
+  const index = text.search(firstMatcher)
+  if (index < 0) return undefined
+  return otherMatchers.every((matcher) => matcher.test(text)) ? { index, text } : undefined
+}
+
+export function findLiteralSearchMatch(value: string, query: string, matchAllTerms = false): number | undefined {
+  return findLiteralSearchLocation(value, query, matchAllTerms)?.index
+}
+
+/**
  * The renderer's per-session message matcher (_searchSessions): newest-first
  * matches from the current thread, then history threads.
  */

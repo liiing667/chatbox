@@ -325,4 +325,83 @@ describe('SessionSearchService', () => {
     expect((await search.search('needle', { sessionId: 'a' })).hits).toEqual([])
     expect(vi.mocked(source.readSessionSearchCandidates).mock.calls.at(-1)?.[0].messageIds).toEqual(['selected'])
   })
+
+  it('fills a one-result slot from an older match after the newest candidate is edited away', async () => {
+    const value = session('a', [message('older', 'inside-word needlexample'), message('newest', 'needle before edit')])
+    const { repository, source, search } = await harness([value])
+    vi.mocked(source.readSessionSearchWindow).mockImplementation(async (request) => {
+      if (request.messageId === 'newest') {
+        await repository.executeSessionCommand('a', {
+          type: 'update',
+          messageId: 'newest',
+          updater: { contentParts: [{ type: 'text', text: 'edited away' }] },
+        })
+      }
+      return repository.readSessionSearchWindow(request)
+    })
+
+    const result = await search.search('needle', { sessionId: 'a', limit: 1 })
+    expect(result.failedSessionIds).toEqual([])
+    expect(result.hits.map((hit) => hit.messageId)).toEqual(['older'])
+    expect(result.hits[0]?.preview).toContain('needlexample')
+  })
+
+  it('continues across a page boundary when the capped newest hit is invalidated', async () => {
+    const messages = Array.from({ length: 52 }, (_, index) =>
+      message(`m${index}`, index === 0 ? 'earliest in-word needle' : `ordinary ${index}`)
+    )
+    messages[51] = message('m51', 'newest needle stale')
+    const { repository, source, search } = await harness([session('a', messages)])
+    vi.mocked(source.readSessionSearchWindow).mockImplementation(async (request) => {
+      if (request.messageId === 'm51') {
+        await repository.executeSessionCommand('a', {
+          type: 'update',
+          messageId: 'm51',
+          updater: { contentParts: [{ type: 'text', text: 'no match' }] },
+        })
+      }
+      return repository.readSessionSearchWindow(request)
+    })
+
+    const result = await search.search('needle', { sessionId: 'a', limit: 1 })
+    expect(result.failedSessionIds).toEqual([])
+    expect(result.hits.map((hit) => hit.messageId)).toEqual(['m0'])
+  })
+
+  it('matches NFC and NFD text literally while retaining punctuation and substrings', async () => {
+    const nfdAccent = 'cafe\u0301' // c-a-f-e + combining acute: NFD café
+    const nfcAccent = 'caf\u00e9' // c-a-f + precomposed é: NFC café
+    const value = session('a', [
+      message('nfd', `NFD ${nfdAccent} here`),
+      message('nfc', `NFC ${nfcAccent} here`),
+      message('punctuation', 'literal a+b [x] and xneedle y'),
+    ])
+    const { search } = await harness([value])
+
+    await expect(search.search(nfcAccent, { sessionId: 'a' })).resolves.toMatchObject({
+      hits: [expect.objectContaining({ messageId: 'nfc' }), expect.objectContaining({ messageId: 'nfd' })],
+    })
+    await expect(search.search(nfdAccent, { sessionId: 'a' })).resolves.toMatchObject({
+      hits: [expect.objectContaining({ messageId: 'nfc' }), expect.objectContaining({ messageId: 'nfd' })],
+    })
+    expect((await search.search('a+b [x]', { sessionId: 'a' })).hits.map((hit) => hit.messageId)).toEqual([
+      'punctuation',
+    ])
+    expect((await search.search('need', { sessionId: 'a' })).hits.map((hit) => hit.messageId)).toEqual(['punctuation'])
+    expect((await search.search('a[b', { sessionId: 'a' })).hits).toEqual([])
+  })
+
+  it('fills only the remaining global quota after an earlier session returns fewer hits', async () => {
+    const { search } = await harness([
+      session('a', [message('a1', 'needle in the first session')]),
+      session('b', [message('b1', 'older needle in second session'), message('b2', 'newest needle in second session')]),
+    ])
+
+    const result = await search.search('needle', { limit: 2 })
+    expect(result.limitReached).toBe(true)
+    expect(result.hits.map((hit) => [hit.sessionId, hit.messageId])).toEqual([
+      ['a', 'a1'],
+      ['b', 'b2'],
+    ])
+  })
 })
