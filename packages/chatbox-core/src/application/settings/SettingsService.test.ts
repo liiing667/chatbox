@@ -55,6 +55,14 @@ describe('SettingsService', () => {
     expect(storage.value).toMatchObject({ language: 'zh-Hans', fontSize: 18 })
   })
 
+  test('marks an explicit language change as initialized so startup system language cannot revert it', () => {
+    const service = new SettingsService(new MemorySettingsStorage(), { isDesktopLike: false })
+
+    service.updateSettings({ language: 'zh-Hans', fontSize: 23 })
+
+    expect(service.getSettings()).toMatchObject({ language: 'zh-Hans', fontSize: 23, languageInited: true })
+  })
+
   test('hydrates once and writes the current envelope on the next update', async () => {
     const defaults = createDefaultSettings()
     const storage = new MemorySettingsStorage({

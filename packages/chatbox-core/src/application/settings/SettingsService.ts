@@ -95,6 +95,14 @@ export class SettingsService implements SettingsRepositoryPort {
         nextRecord[key] = parsedRecord[key]
       }
     }
+    if (
+      Object.prototype.hasOwnProperty.call(resultRecord, 'language') &&
+      !Object.is(resultRecord.language, currentRecord.language)
+    ) {
+      // An explicit language choice must not be overwritten by the delayed
+      // first-run system-language detection after a reload.
+      nextRecord.languageInited = true
+    }
     if ((this.snapshot.memoryEnabled !== false) !== (parsed.memoryEnabled !== false)) {
       nextRecord.memoryStateToken = createMemoryStateToken()
     }

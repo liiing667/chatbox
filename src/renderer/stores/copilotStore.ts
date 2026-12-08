@@ -10,6 +10,7 @@ export {
 } from '@chatbox/core/application/memory'
 export {
   addOrUpdateMyCopilot,
+  saveCopilotWithMemory,
   copilotMemoryOwnersAtom,
   copilotMemoryTokensAtom,
   getCopilotName,

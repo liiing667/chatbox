@@ -15,6 +15,13 @@ export {
   searchCopilots,
 } from './CopilotService'
 export {
+  COPILOT_DEFINITION_INDEX_KEY,
+  COPILOT_DEFINITION_SHARD_PREFIX,
+  CopilotDefinitionRepository,
+  copilotDefinitionShardKey,
+  type CopilotDefinitionRepositoryOptions,
+} from './CopilotDefinitionRepository'
+export {
   type CopilotUsageAction,
   FeaturedCopilotClient,
   type FeaturedCopilotClientOptions,

@@ -1578,6 +1578,7 @@
   "Reminders": "提醒事项",
   "Health (read only)": "健康（只读）",
   "Failed to save settings": "保存设置失败",
+  "Failed to save Copilot. Please try again.": "保存助手失败，请重试。",
   "Remove attachments before changing modes.": "请先移除附件再切换模式。",
   "Enabled tools load only when needed. System permissions are requested when a tool is used.": "已启用的工具仅在需要时加载。使用系统工具时才会请求相应权限。",
   "Configure Web Search to use this capability.": "配置联网搜索以使用此功能。",

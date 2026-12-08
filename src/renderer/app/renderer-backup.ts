@@ -1,3 +1,4 @@
+import { MY_COPILOTS_STORAGE_KEY } from '@chatbox/core/application/copilots'
 import { SessionRowMigration, SessionRowWriteQueue } from '@chatbox/core/application/session'
 import { type BackupExportFormat, type BackupExportResult, exportBackupStream } from '@chatbox/core/backup-export'
 import {
@@ -27,7 +28,7 @@ import { CurrentSessionRecordStore } from '@/adapters/CurrentSessionRecordStore'
 import { type ArchiveSource, type DownloadProgress, downloadDeepSeekArchive } from '@/adapters/deepseek-download'
 import platform from '@/platform'
 import { IndexedDBBackupWorkspace } from '@/storage/BackupWorkspace'
-import { reloadCopilotDefinitions, rendererMemoryService } from '@/stores/memoryRuntime'
+import { readCopilotDefinitions, reloadCopilotDefinitions, rendererMemoryService } from '@/stores/memoryRuntime'
 import { rendererApplication } from './renderer-application'
 
 export interface RendererBackupSnapshot {
@@ -39,7 +40,10 @@ export interface RendererBackupSnapshot {
 }
 type RendererBackupSelection = BackupSelection & { excludedSessionIds?: readonly string[] }
 const rawKV: KeyValueStoragePort = {
-  get: async <T>(key: string) => ((await platform.getStoreValue(key)) ?? null) as T | null,
+  get: async <T>(key: string) => {
+    if (key === MY_COPILOTS_STORAGE_KEY) return (await readCopilotDefinitions()) as T
+    return ((await platform.getStoreValue(key)) ?? null) as T | null
+  },
   set: (key, value) => platform.setStoreValue(key, value),
   remove: (key) => platform.delStoreValue(key),
   keys: () => platform.getAllStoreKeys(),

@@ -1,4 +1,4 @@
-import { MY_COPILOTS_STORAGE_KEY } from '@chatbox/core/application/copilots'
+import { CopilotDefinitionRepository } from '@chatbox/core/application/copilots'
 import {
   AGENT_MEMORIES_STORAGE_KEY,
   COPILOT_MEMORIES_STORAGE_KEY,
@@ -92,13 +92,60 @@ function createMemoryPreferenceWriter<T>(write: (value: T[]) => Promise<void>): 
   }
 }
 
-const myCopilots = createMirroredListAtom<CopilotDetail>(
-  MY_COPILOTS_STORAGE_KEY,
-  createMemoryPreferenceWriter<CopilotDetail>((value) =>
-    storage.setItemNow(nonSessionStorageKey(MY_COPILOTS_STORAGE_KEY), value)
-  ),
-  () => storage.removeItem(nonSessionStorageKey(MY_COPILOTS_STORAGE_KEY))
-)
+const copilotDefinitionRepository = new CopilotDefinitionRepository({
+  get: <T>(key: string) => storage.getItemRaw<T>(key),
+  set: <T>(key: string, value: T) => storage.setItemNow(key, value),
+  remove: (key) => storage.removeItem(key),
+  keys: () => storage.getAllKeys(),
+})
+
+const myCopilotsAtom = atomWithStorage<CopilotDetail[]>('myCopilots', [], {
+  // Persistence is owned by CopilotDefinitionRepository; this storage adapter
+  // only makes React's atom hydration use the same serialized mirror.
+  getItem: () => myCopilots.read(),
+  setItem: () => Promise.resolve(),
+  removeItem: () => Promise.resolve(),
+})
+let copilotMirrorCurrent: CopilotDetail[] | undefined
+
+function publishCopilotDefinitions(records: CopilotDetail[]): void {
+  copilotMirrorCurrent = records
+  getDefaultStore().set(myCopilotsAtom, records)
+}
+
+// Test harnesses and legacy callers may prime the Jotai atom directly. Keep the
+// module mirror aligned so the serialized definition lock builds on that value.
+getDefaultStore().sub(myCopilotsAtom, () => {
+  copilotMirrorCurrent = getDefaultStore().get(myCopilotsAtom)
+})
+
+const myCopilots = {
+  atom: myCopilotsAtom,
+  peek: () => copilotMirrorCurrent,
+  async read(): Promise<CopilotDetail[]> {
+    if (copilotMirrorCurrent !== undefined) return copilotMirrorCurrent
+    const records = await copilotDefinitionRepository.read()
+    publishCopilotDefinitions(records)
+    return records
+  },
+  async update(updater: (items: CopilotDetail[]) => CopilotDetail[]): Promise<CopilotDetail[]> {
+    const current = await this.read()
+    const next = updater(current)
+    publishCopilotDefinitions(next)
+    try {
+      await copilotDefinitionRepository.replaceAll(next)
+    } catch (error) {
+      publishCopilotDefinitions(current)
+      throw error
+    }
+    return next
+  },
+  async reload(): Promise<CopilotDetail[]> {
+    const records = await copilotDefinitionRepository.reload()
+    publishCopilotDefinitions(records)
+    return records
+  },
+}
 const memoryOwners = createMirroredListAtom<CopilotMemoryOwner>(
   COPILOT_MEMORY_OWNERS_STORAGE_KEY,
   createMemoryPreferenceWriter<CopilotMemoryOwner>((value) =>
@@ -123,7 +170,10 @@ export const reloadCopilotDefinitions = async (): Promise<void> => {
   await myCopilots.reload()
 }
 
-export const myCopilotsAtom = myCopilots.atom
+/** Read the assembled Copilot projection for backup/export and other KV readers. */
+export const readCopilotDefinitions = async (): Promise<CopilotDetail[]> => myCopilots.read()
+
+export { myCopilotsAtom }
 export const copilotMemoryOwnersAtom = memoryOwners.atom
 export const copilotMemoryTokensAtom = memoryTokens.atom
 
@@ -170,18 +220,57 @@ export function withCopilotDefinitionsLock<T>(
   return run
 }
 
+function mergeCopilotDefinition(copilots: CopilotDetail[], target: CopilotDetail, now: number): CopilotDetail[] {
+  const existingIndex = copilots.findIndex((copilot) => copilot.id === target.id)
+  if (existingIndex === -1) {
+    const saved: CopilotDetail = { ...target, createdAt: target.createdAt ?? now, updatedAt: now }
+    return [saved, ...copilots]
+  }
+
+  return copilots.map((copilot, index) => {
+    if (index !== existingIndex) return copilot
+    return {
+      ...copilot,
+      ...target,
+      id: copilot.id,
+      createdAt: copilot.createdAt ?? target.createdAt ?? now,
+      updatedAt: now,
+    }
+  })
+}
+
 export function addOrUpdateMyCopilot(target: CopilotDetail): Promise<void> {
-  return withCopilotDefinitionsLock(() =>
-    myCopilots.update((copilots) => {
-      const existingIndex = copilots.findIndex((copilot) => copilot.id === target.id)
-      if (existingIndex === -1) {
-        return [{ ...target, createdAt: Date.now(), updatedAt: Date.now() }, ...copilots]
+  return withCopilotDefinitionsLock(() => myCopilots.update((copilots) => mergeCopilotDefinition(copilots, target, Date.now())))
+}
+
+/**
+ * Persist a Copilot definition and its memory scope as one user-confirmed save.
+ * If the memory preference write fails, the previous definition is restored and
+ * the memory service rolls back its own preference records. The next retry can
+ * therefore apply the complete new instruction together with the new scope.
+ */
+export async function saveCopilotWithMemory(
+  target: CopilotDetail,
+  memoryEnabled: boolean
+): Promise<void> {
+  return withCopilotDefinitionsLock(async () => {
+    const previous = await myCopilots.read()
+    try {
+      await myCopilots.update((copilots) => mergeCopilotDefinition(copilots, target, Date.now()))
+      await rendererMemoryService.setCopilotMemoryEnabled({ id: target.id, name: target.name }, memoryEnabled)
+    } catch (error) {
+      const [definitionRollback] = await Promise.allSettled([
+        myCopilots.update(() => previous),
+        Promise.allSettled([memoryOwners.reload(), memoryTokens.reload()]),
+      ])
+      if (definitionRollback.status === 'rejected') {
+        throw new Error('Copilot definition could not be restored after a combined save failure', {
+          cause: definitionRollback.reason instanceof Error ? definitionRollback.reason : error,
+        })
       }
-      return copilots.map((copilot, index) =>
-        index === existingIndex ? { ...copilot, ...target, updatedAt: Date.now() } : copilot
-      )
-    })
-  )
+      throw error
+    }
+  })
 }
 
 export function removeMyCopilot(id: string): Promise<void> {

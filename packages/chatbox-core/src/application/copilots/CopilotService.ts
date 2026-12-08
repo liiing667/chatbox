@@ -1,7 +1,9 @@
 import type { CopilotDetail, ImageSource } from '@shared/types'
 import type { KeyValueStoragePort } from '../../ports'
 
-export const MY_COPILOTS_STORAGE_KEY = 'myCopilots'
+import { CopilotDefinitionRepository } from './CopilotDefinitionRepository'
+
+export { MY_COPILOTS_STORAGE_KEY } from './CopilotDefinitionRepository'
 
 export interface CopilotSnapshot {
   copilots: readonly CopilotDetail[]
@@ -24,7 +26,7 @@ export interface CopilotSaveOptions {
 }
 export interface CopilotServiceOptions {
   memoryLifecycle?: CopilotMemoryLifecycle
-  storage: Pick<KeyValueStoragePort, 'get' | 'set'>
+  storage: Pick<KeyValueStoragePort, 'get' | 'set'> & Partial<Pick<KeyValueStoragePort, 'remove' | 'keys'>>
   now?: () => number
 }
 
@@ -76,9 +78,11 @@ export class CopilotService {
   private queue: Promise<unknown> = Promise.resolve()
   private readonly listeners = new Set<() => void>()
   private readonly now: () => number
+  private readonly definitions: CopilotDefinitionRepository
 
   constructor(private readonly options: CopilotServiceOptions) {
     this.now = options.now ?? Date.now
+    this.definitions = new CopilotDefinitionRepository(options.storage)
   }
 
   getSnapshot = (): CopilotSnapshot => this.snapshot
@@ -103,7 +107,7 @@ export class CopilotService {
   }
 
   reload(): Promise<void> {
-    return this.enqueue(() => this.read())
+    return this.enqueue(() => this.read(true))
   }
 
   upsert(copilot: CopilotDetail, options: CopilotSaveOptions = {}): Promise<CopilotDetail> {
@@ -111,9 +115,23 @@ export class CopilotService {
       await this.ensureHydrated()
       if (options.memoryEnabled !== undefined && !this.options.memoryLifecycle)
         throw new Error('Copilot memory is unavailable')
+      const previousRecords = this.records
       const saved = await this.writeCopilot(copilot)
       if (options.memoryEnabled !== undefined)
-        await this.options.memoryLifecycle?.setCopilotMemoryEnabled(saved, options.memoryEnabled)
+        try {
+          await this.options.memoryLifecycle?.setCopilotMemoryEnabled(saved, options.memoryEnabled)
+        } catch (error) {
+          try {
+            await this.persist(previousRecords)
+            this.publishRecords()
+          } catch (rollbackError) {
+            await this.read(true).catch(() => undefined)
+            throw new Error('Copilot definition could not be restored after a memory save failure', {
+              cause: rollbackError instanceof Error ? rollbackError : error,
+            })
+          }
+          throw error
+        }
       return saved
     })
   }
@@ -133,7 +151,7 @@ export class CopilotService {
     return this.enqueue(async () => {
       await this.ensureHydrated()
       const records = this.records.filter((copilot) => copilot.id !== id)
-      const commitRemoval = () => this.options.storage.set(MY_COPILOTS_STORAGE_KEY, records)
+      const commitRemoval = () => this.persist(records, new Set(), new Set([id]))
       if (this.options.memoryLifecycle) await this.options.memoryLifecycle.retireCopilot(id, commitRemoval)
       else await commitRemoval()
       this.records = records
@@ -151,7 +169,7 @@ export class CopilotService {
   }
 
   withStorageLock<T>(operation: (scope: CopilotStorageScope) => Promise<T>): Promise<T> {
-    return this.enqueue(() => operation({ reload: () => this.read() }), false)
+    return this.enqueue(() => operation({ reload: () => this.read(true) }), false)
   }
 
   private enqueue<T>(operation: () => Promise<T>, reportError = true): Promise<T> {
@@ -172,12 +190,12 @@ export class CopilotService {
     if (!this.hydrated) await this.read()
   }
 
-  private async read(): Promise<void> {
+  private async read(forceReload = false): Promise<void> {
     this.hydrated = false
     this.publish({ ...this.snapshot, isLoading: true, error: null })
     try {
-      const stored = await this.options.storage.get<unknown>(MY_COPILOTS_STORAGE_KEY)
-      if (stored !== null && (!Array.isArray(stored) || !stored.every(isCopilotDetail))) {
+      const stored = forceReload ? await this.definitions.reload() : await this.definitions.read()
+      if (!stored.every(isCopilotDetail)) {
         throw new Error('Invalid saved Copilots')
       }
       this.records = stored ?? []
@@ -214,12 +232,16 @@ export class CopilotService {
     const records = previous
       ? this.records.map((record) => (record.id === next.id ? next : record))
       : [next, ...this.records]
-    await this.persist(records)
+    await this.persist(records, new Set([next.id]))
     return next
   }
 
-  private async persist(records: CopilotDetail[]): Promise<void> {
-    await this.options.storage.set(MY_COPILOTS_STORAGE_KEY, records)
+  private async persist(
+    records: CopilotDetail[],
+    changedIds: ReadonlySet<string> = new Set(records.map((record) => record.id)),
+    deletedIds: ReadonlySet<string> = new Set()
+  ): Promise<void> {
+    await this.definitions.replaceAll(records, changedIds, deletedIds)
     this.records = records
     this.publishRecords()
   }

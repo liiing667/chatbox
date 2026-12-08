@@ -16,7 +16,16 @@ export class RendererSettingsStorage implements SettingsStoragePort {
   }
 
   write(value: unknown): Promise<void> {
-    return storage.setItem(SETTINGS_STORAGE_KEY, value)
+    // SettingsService uses the returned promise as its persistence barrier before
+    // reloads. StoreStorage.setItem is debounced and resolves before the trailing
+    // write, so use the immediate durable write here.
+    const storageWithImmediateWrite = storage as unknown as {
+      setItemNow?: (key: string, value: unknown) => Promise<void>
+      setItem: (key: string, value: unknown) => Promise<void>
+    }
+    return storageWithImmediateWrite.setItemNow
+      ? storageWithImmediateWrite.setItemNow(SETTINGS_STORAGE_KEY, value)
+      : storageWithImmediateWrite.setItem(SETTINGS_STORAGE_KEY, value)
   }
 
   remove(): Promise<void> {

@@ -64,7 +64,7 @@ function FontSizeControl() {
         flex={1}
         step={1}
         min={10}
-        max={22}
+        max={32}
         marks={[{ value: DEFAULT_FONT_SIZE }]}
         value={draft}
         onChange={setDraft}

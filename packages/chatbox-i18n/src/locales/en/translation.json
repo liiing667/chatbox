@@ -1578,6 +1578,7 @@
   "Reminders": "Reminders",
   "Health (read only)": "Health (read only)",
   "Failed to save settings": "Failed to save settings",
+  "Failed to save Copilot. Please try again.": "Failed to save Copilot. Please try again.",
   "Remove attachments before changing modes.": "Remove attachments before changing modes.",
   "Enabled tools load only when needed. System permissions are requested when a tool is used.": "Enabled tools load only when needed. System permissions are requested when a tool is used.",
   "Configure Web Search to use this capability.": "Configure Web Search to use this capability.",

@@ -5,7 +5,7 @@ import { RendererSettingsStorage } from './RendererSettingsStorage'
 
 const mocks = vi.hoisted(() => ({
   platform: { type: 'desktop', isDesktopLike: true, getSettings: vi.fn() },
-  storage: { getItem: vi.fn(), setItem: vi.fn(), removeItem: vi.fn() },
+  storage: { getItem: vi.fn(), setItem: vi.fn(), setItemNow: vi.fn(), removeItem: vi.fn() },
 }))
 vi.mock('@/platform', () => ({ default: mocks.platform }))
 vi.mock('@/storage', () => ({ default: mocks.storage }))
@@ -29,7 +29,7 @@ describe('Electron host settings recovery', () => {
 
     service.updateSettings({ fontSize: 18 })
     await service.flushPersistence()
-    expect(mocks.storage.setItem).toHaveBeenCalledWith(
+    expect(mocks.storage.setItemNow).toHaveBeenCalledWith(
       'settings',
       expect.objectContaining({ allowReportingAndTracking: false, fontSize: 18 })
     )

@@ -68,7 +68,7 @@ describe('MessageInputField', () => {
     settingsStore.setState({ fontSize: initialFontSize })
   })
 
-  test.each([14, 22])('follows the Font Size setting (%ipx)', (fontSize) => {
+  test.each([14, 22, 23, 32])('follows the Font Size setting (%ipx)', (fontSize) => {
     settingsStore.setState({ fontSize })
     renderField()
 

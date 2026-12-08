@@ -148,6 +148,9 @@ export {
 export {
   COPILOT_PREFERENCES_STORAGE_KEY,
   type CopilotDetail,
+  CopilotDefinitionRepository,
+  COPILOT_DEFINITION_INDEX_KEY,
+  COPILOT_DEFINITION_SHARD_PREFIX,
   CopilotPreferences,
   type CopilotPreferencesSnapshot,
   CopilotService,

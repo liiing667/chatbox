@@ -259,7 +259,7 @@ describe('CopilotService', () => {
     }
   })
 
-  test('memory save failure keeps the persisted ID for retry and deletion waits for retirement', async () => {
+  test('a failed combined save restores the previous definition and can retry, then deletion waits for retirement', async () => {
     const storage = new MemoryStorage()
     const retirement = deferred<void>()
     const memoryLifecycle = {
@@ -273,12 +273,25 @@ describe('CopilotService', () => {
       }),
     }
     const service = new CopilotService({ storage, memoryLifecycle, now: () => 10 })
-    await expect(service.upsert(copilot('new'), { memoryEnabled: true })).rejects.toThrow('memory write failed')
-    expect(service.getSnapshot().copilots.map((item) => item.id)).toEqual(['new'])
-    await service.upsert(copilot('new'), { memoryEnabled: true })
-    expect(service.getSnapshot().copilots).toHaveLength(1)
-    const removing = service.remove('new')
-    await vi.waitFor(() => expect(memoryLifecycle.retireCopilot).toHaveBeenCalledWith('new', expect.any(Function)))
+    const previous = copilot('cp1', { name: 'Old Name', prompt: 'Old instruction' })
+    storage.values.set(MY_COPILOTS_STORAGE_KEY, [previous])
+    await service.hydrate()
+
+    const updated = copilot('cp1', { name: 'New Name', prompt: 'New instruction' })
+    await expect(service.upsert(updated, { memoryEnabled: false })).rejects.toThrow('memory write failed')
+    expect(service.getSnapshot().copilots).toEqual([previous])
+    expect(await storage.get(MY_COPILOTS_STORAGE_KEY)).toEqual([
+      expect.objectContaining({ id: 'cp1', name: 'Old Name', prompt: 'Old instruction' }),
+    ])
+
+    await service.upsert(updated, { memoryEnabled: false })
+    expect(service.getSnapshot().copilots.find((item) => item.id === 'cp1')).toMatchObject({
+      name: 'New Name',
+      prompt: 'New instruction',
+    })
+
+    const removing = service.remove('cp1')
+    await vi.waitFor(() => expect(memoryLifecycle.retireCopilot).toHaveBeenCalledWith('cp1', expect.any(Function)))
     expect(service.getSnapshot().copilots).toHaveLength(1)
     retirement.resolve()
     await removing

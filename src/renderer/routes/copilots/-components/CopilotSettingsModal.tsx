@@ -12,6 +12,8 @@ import { handleImageInputAndSave, ImageInStorage } from '@/components/Image'
 import { useCopilotMemory } from '@/hooks/useCopilots'
 import { useIsSmallScreen } from '@/hooks/useScreenChange'
 import { trackingEvent } from '@/packages/event'
+import { saveCopilotWithMemory } from '@/stores/copilotStore'
+import { add as addToast } from '@/stores/toastActions'
 import { StorageKeyGenerator } from '@/storage/StoreStorage'
 import { CopilotMemoriesList } from './CopilotMemoriesList'
 
@@ -25,13 +27,14 @@ export interface CopilotSettingsModalProps {
 }
 
 const CopilotSettingsModal = NiceModal.create(
-  ({ copilot, onSave, onDelete: _onDelete, mode = 'create' }: CopilotSettingsModalProps) => {
+  ({ copilot, onSave: _onSave, onDelete: _onDelete, mode = 'create' }: CopilotSettingsModalProps) => {
     const modal = useModal()
     const { t } = useTranslation()
     const isSmallScreen = useIsSmallScreen()
     const [formData, setFormData] = useState<CopilotDetail | null>(null)
     const [errors, setErrors] = useState<Record<string, string>>({})
-    const { readEnabled: readCopilotMemoryEnabled, setEnabled: setCopilotMemory } = useCopilotMemory()
+    const [saving, setSaving] = useState(false)
+    const { readEnabled: readCopilotMemoryEnabled } = useCopilotMemory()
     const [memoryEnabled, setMemoryEnabled] = useState<boolean>()
 
     useEffect(() => {
@@ -129,12 +132,12 @@ const CopilotSettingsModal = NiceModal.create(
       modal.hide()
     }
 
-    const handleSave = () => {
+    const handleSave = async () => {
       if (!formData || memoryEnabled === undefined) return
+      if (saving) return
       if (!validate()) return
 
       const trimmedData = {
-        createdAt: Date.now(),
         ...formData,
         name: formData.name.trim(),
         prompt: formData.prompt.trim(),
@@ -142,11 +145,17 @@ const CopilotSettingsModal = NiceModal.create(
         updatedAt: Date.now(),
       }
 
-      onSave(trimmedData)
-      setCopilotMemory({ id: trimmedData.id, name: trimmedData.name }, memoryEnabled)
-      trackingEvent(mode === 'edit' ? 'edit_copilot' : 'create_copilot', { event_category: 'user' })
-      modal.resolve(trimmedData)
-      modal.hide()
+      setSaving(true)
+      try {
+        await saveCopilotWithMemory(trimmedData, memoryEnabled)
+        trackingEvent(mode === 'edit' ? 'edit_copilot' : 'create_copilot', { event_category: 'user' })
+        modal.resolve(trimmedData)
+        modal.hide()
+      } catch (error) {
+        console.error('CopilotSettingsModal: failed to save copilot and memory', error)
+        addToast(t('Failed to save Copilot. Please try again.'))
+        setSaving(false)
+      }
     }
 
     if (!formData) return null
@@ -356,7 +365,7 @@ const CopilotSettingsModal = NiceModal.create(
             <Button variant="outline" onClick={handleClose}>
               {t('cancel')}
             </Button>
-            <Button disabled={memoryEnabled === undefined} onClick={handleSave}>
+            <Button disabled={memoryEnabled === undefined} loading={saving} onClick={handleSave}>
               {t('save')}
             </Button>
           </Flex>
