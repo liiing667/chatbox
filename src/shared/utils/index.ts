@@ -1,6 +1,7 @@
 export * from './json_utils'
 export * from './llm_utils'
 export * from './network_utils'
+export * from './text'
 export * from './word_count'
 
 // Format numbers with K/M suffixes (for tokens, file sizes, etc.)

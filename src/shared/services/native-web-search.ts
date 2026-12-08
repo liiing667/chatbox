@@ -303,11 +303,12 @@ async function searchNativeQuerit(
     error?: unknown
     results?: { result?: Array<{ title: string; url: string; snippet: string }> }
   }
-  if (payload.error_code !== 200) {
-    // Keep the renderer's diagnostic: an HTTP 200 with a business error_code
-    // (e.g. invalid/expired key) otherwise yields zero results with no trace.
-    console.error('Querit search API error:', payload.error_code, payload.error)
-    return []
+  if (payload.error_code !== undefined && payload.error_code !== 200) {
+    // An HTTP 200 carrying a business error (e.g. invalid/expired key, quota exhausted) is a
+    // refusal, not an empty result. Throw so callers treat it as a failure, never cache it, and
+    // retry against the recovered service instead of replaying an empty success forever.
+    const detail = nonEmptyString(typeof payload.error === 'string' ? payload.error : undefined)
+    throw new Error(detail ? `Querit search API error (${payload.error_code}): ${detail}` : `Querit search API error (${payload.error_code})`)
   }
   if (!payload.results?.result || !Array.isArray(payload.results.result)) {
     return []

@@ -10,6 +10,19 @@ import type { ImageToolResults } from './view-image'
 
 vi.mock('@/analytics/agent-mode', () => ({ trackAgentModeFullAccessBypass: vi.fn() }))
 
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i)
+    if (unit >= 0xd800 && unit <= 0xdbff && !(text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff)) {
+      return true
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff && !(text.charCodeAt(i - 1) >= 0xd800 && text.charCodeAt(i - 1) <= 0xdbff)) {
+      return true
+    }
+  }
+  return false
+}
+
 type BrowserTool = {
   description: string
   inputSchema: { jsonSchema: { properties: { command: { enum: string[] } } } }
@@ -134,6 +147,25 @@ describe('browser tool', () => {
     expect(output.value).toContain('Title: Example')
     expect(output.value).toContain('Page: p-1')
     expect(output.value).toContain('[Content truncated. Showing 500 of 2000 characters.]')
+  })
+
+  it('ends a truncated read on a complete visible character, keeping title and URL intact', async () => {
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'
+    const page = `${'x'.repeat(498)}${family}${'y'.repeat(50)}`
+    const tool = browserTool(createBrowser(page))
+    const input = { command: 'read', url: 'https://example.com/emoji', maxLength: 500 }
+
+    const result = await tool.execute(input, {})
+    const output = tool.toModelOutput({ toolCallId: 'call', input, output: result }) as { value: string }
+
+    expect(result.content.length).toBeLessThanOrEqual(500)
+    expect(result.truncated).toBe(true)
+    // The output remains valid Unicode with no lone surrogate from a split emoji/ZWJ sequence.
+    expect(hasLoneSurrogate(result.content)).toBe(false)
+    // Source and title are still presented to the model alongside the truncation note.
+    expect(output.value).toContain('Title: Example')
+    expect(output.value).toContain('URL: https://example.com/final')
+    expect(output.value).toContain('[Content truncated.')
   })
 
   it('tells the model once the user acted on the page and which earlier runs finished', async () => {

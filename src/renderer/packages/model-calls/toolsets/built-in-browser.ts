@@ -15,6 +15,7 @@ import { TASK_SANDBOX_EXTRA_WRITE_PATHS } from '@shared/task-sandbox'
 import { VIEW_IMAGE_MAX_NORMALIZED_LENGTH } from '@shared/tools/view-image-batch'
 import type { AppActionApprovalDetails } from '@shared/types'
 import { formatFileSize } from '@shared/utils'
+import { truncateToVisibleCharacters } from '@shared/utils/text'
 import { validatedToolSchema } from '@shared/validated-tool-schema'
 import type { ToolSet } from 'ai'
 import { trackAgentModeFullAccessBypass } from '@/analytics/agent-mode'
@@ -261,7 +262,9 @@ async function readPage(builtInBrowser: BuiltInBrowser, input: BrowserToolInput,
   const limit = Math.min(Math.max(input.maxLength ?? DEFAULT_READ_MAX_CHARS, 500), 50_000)
   const page = await builtInBrowser.request({ kind: 'read', url: input.url, ...tabTarget(input) }, { signal })
   const content = page.content.trim()
-  const shown = content.slice(0, limit)
+  // Cut only at a complete visible character so emoji and combining marks stay intact; the model
+  // input built from this output must never contain a lone surrogate or a dangling mark.
+  const { text: shown, truncated } = truncateToVisibleCharacters(content, limit)
   return {
     url: page.url,
     title: page.title,
@@ -270,7 +273,7 @@ async function readPage(builtInBrowser: BuiltInBrowser, input: BrowserToolInput,
     ...pageEvents(page),
     content: shown,
     originalLength: content.length,
-    truncated: content.length > shown.length,
+    truncated,
     ...(page.readMode === 'text' ? { readMode: page.readMode } : {}),
   }
 }

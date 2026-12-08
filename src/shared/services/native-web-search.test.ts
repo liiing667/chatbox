@@ -209,6 +209,46 @@ describe('native web search', () => {
     await expect(searchNativeWeb('q', { apiKey: 'bad', fetchFn })).rejects.toThrow('status 401')
   })
 
+  it('searches Querit with the result count and time-range filters', async () => {
+    const fetchFn = mockFetchResponse({
+      error_code: 200,
+      results: { result: [{ title: 'Fresh', url: 'https://fresh.test', snippet: 'today' }] },
+    })
+    const items = await searchNativeWeb('q', {
+      provider: 'querit',
+      apiKey: 'querit-key',
+      maxResults: 10,
+      queritTimeRange: 'y1',
+      fetchFn,
+    })
+    expect(items).toEqual([{ title: 'Fresh', link: 'https://fresh.test', snippet: 'today' }])
+    const [url, init] = (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0]
+    expect(url).toBe('https://api.querit.ai/v1/search')
+    const body = JSON.parse((init as RequestInit).body as string)
+    expect(body).toMatchObject({ query: 'q', count: 10, filters: { timeRange: { date: 'y1' } } })
+  })
+
+  it('treats a Querit business refusal (HTTP 200 with error_code) as a failure, not an empty result', async () => {
+    const fetchFn = mockFetchResponse({ error_code: 401, error: 'invalid api key' })
+    await expect(
+      searchNativeWeb('q', { provider: 'querit', apiKey: 'bad-key', fetchFn })
+    ).rejects.toThrow(/Querit search API error \(401\).*invalid api key/)
+  })
+
+  it('preserves a genuine Querit empty result when the business code is success', async () => {
+    const fetchFn = mockFetchResponse({ error_code: 200, results: { result: [] } })
+    await expect(
+      searchNativeWeb('obscure query', { provider: 'querit', apiKey: 'key', fetchFn })
+    ).resolves.toEqual([])
+  })
+
+  it('preserves an empty result when Querit omits the result array without an error code', async () => {
+    const fetchFn = mockFetchResponse({ results: {} })
+    await expect(
+      searchNativeWeb('obscure query', { provider: 'querit', apiKey: 'key', fetchFn })
+    ).resolves.toEqual([])
+  })
+
   it('formats the search context block', () => {
     const context = formatNativeWebSearchContext('chatbox', [
       { title: 'One', link: 'https://one.test', snippet: 'first' },

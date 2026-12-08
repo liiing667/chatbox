@@ -48,6 +48,19 @@ type ParseLinkToolLike = {
   }>
 }
 
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i)
+    if (unit >= 0xd800 && unit <= 0xdbff && !(text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff)) {
+      return true
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff && !(text.charCodeAt(i - 1) >= 0xd800 && text.charCodeAt(i - 1) <= 0xdbff)) {
+      return true
+    }
+  }
+  return false
+}
+
 async function execParseLink(input: ParseLinkInput, abortSignal?: AbortSignal) {
   // The `tool()` wrapper from `ai` exposes `execute` directly on the returned object.
   return await (parseLinkTool as unknown as ParseLinkToolLike).execute(input, { abortSignal })
@@ -163,6 +176,22 @@ describe('parseLinkTool', () => {
       expect(result.truncated).toBe(true)
     })
 
+    it('truncates on a complete visible character without splitting an emoji sequence', async () => {
+      getLicenseKeyMock.mockReturnValue('lk-123')
+      parseUserLinkProMock.mockResolvedValue({ key: 'k', title: 't', storageKey: 's' })
+      // A ZWJ family emoji spans many UTF-16 units; a 500-char limit landing inside it must drop
+      // the whole cluster instead of returning a lone surrogate.
+      const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'
+      getStoreBlobMock.mockResolvedValue(`${'a'.repeat(495)}${family}${'b'.repeat(20)}`)
+
+      const result = await execParseLink({ url: 'https://example.com', maxLength: 500 })
+
+      expect(result.content.length).toBeLessThanOrEqual(500)
+      expect(result.truncated).toBe(true)
+      expect(hasLoneSurrogate(result.content)).toBe(false)
+      expect(result.content.endsWith('a'.repeat(495))).toBe(true)
+    })
+
     it('forwards abortSignal to remote.parseUserLinkPro', async () => {
       getLicenseKeyMock.mockReturnValue('lk-123')
       parseUserLinkProMock.mockResolvedValue({ key: 'k', title: 't', storageKey: 's' })
@@ -264,6 +293,55 @@ describe('parseLinkTool', () => {
       expect(result.content.length).toBe(5_000)
       expect(result.originalLength).toBe(15_000)
       expect(result.truncated).toBe(true)
+    })
+  })
+
+  describe('concurrency and in-flight de-duplication', () => {
+    beforeEach(() => {
+      getExtensionSettingsMock.mockReturnValue({ webSearch: { provider: 'tavily' } })
+    })
+
+    it('runs at most two extractions at once while reading eight distinct pages', async () => {
+      let active = 0
+      let peak = 0
+      const parseLink = vi.fn(async (url: string) => {
+        active += 1
+        peak = Math.max(peak, active)
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        active -= 1
+        return { url, title: `Title ${url}`, content: `Body of ${url}` }
+      })
+      getParseLinkProviderMock.mockReturnValue({ parseLink })
+
+      const urls = Array.from({ length: 8 }, (_, i) => `https://example.com/page-${i}`)
+      const results = await Promise.all(urls.map((url) => execParseLink({ url })))
+
+      expect(peak).toBeLessThanOrEqual(2)
+      expect(peak).toBe(2)
+      expect(parseLink).toHaveBeenCalledTimes(8)
+      // Every page keeps its own facts — no cross-talk or dropped pages.
+      expect(results.map((r) => r.url)).toEqual(urls)
+      expect(results.every((r) => r.title.startsWith('Title '))).toBe(true)
+    })
+
+    it('submits a URL once when several calls request it concurrently', async () => {
+      const parseLink = vi.fn(async (url: string) => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        return { url, title: 'Shared', content: 'Shared body' }
+      })
+      getParseLinkProviderMock.mockReturnValue({ parseLink })
+
+      const url = 'https://example.com/shared'
+      const results = await Promise.all([
+        execParseLink({ url }),
+        execParseLink({ url }),
+        execParseLink({ url }),
+      ])
+
+      expect(parseLink).toHaveBeenCalledTimes(1)
+      expect(parseLink).toHaveBeenCalledWith(url, undefined)
+      expect(results).toHaveLength(3)
+      expect(results.every((r) => r.content === 'Shared body')).toBe(true)
     })
   })
 })

@@ -11,11 +11,18 @@ vi.mock('@/stores/settingsStore', () => ({
   settingsStore: { getState: vi.fn(() => ({ providers: {} })) },
 }))
 
-// Mock the search providers to avoid actual network calls
+// Mock the search providers to avoid actual network calls. vi.hoisted makes these mock
+// functions available to the hoisted vi.mock factories below.
+const { bingSearchMock, bingNewsSearchMock, queritSearchMock } = vi.hoisted(() => ({
+  bingSearchMock: vi.fn(),
+  bingNewsSearchMock: vi.fn(),
+  queritSearchMock: vi.fn(),
+}))
+
 vi.mock('./bing', () => {
   return {
     BingSearch: class {
-      search = vi.fn().mockResolvedValue({
+      search = bingSearchMock.mockResolvedValue({
         items: [{ title: 'Bing Result', snippet: 'test', link: 'https://example.com' }],
       })
     },
@@ -25,7 +32,7 @@ vi.mock('./bing', () => {
 vi.mock('./bing-news', () => {
   return {
     BingNewsSearch: class {
-      search = vi.fn().mockResolvedValue({ items: [] })
+      search = bingNewsSearchMock.mockResolvedValue({ items: [] })
     },
   }
 })
@@ -66,6 +73,27 @@ vi.mock('./searxng', async (importOriginal) => {
   }
 })
 
+vi.mock('./querit', () => {
+  return {
+    QueritSearch: class {
+      constructor(
+        private readonly apiKey: string,
+        private readonly maxResults?: number,
+        private readonly timeRange?: string | null
+      ) {}
+      search = queritSearchMock.mockImplementation(async () => ({
+        items: [
+          {
+            title: `Querit ${this.maxResults ?? 5} ${this.timeRange ?? 'none'}`,
+            snippet: 'test',
+            link: 'https://example.com',
+          },
+        ],
+      }))
+    },
+  }
+})
+
 vi.mock('./chatbox-search', () => {
   return {
     ChatboxSearch: class {
@@ -82,6 +110,19 @@ import { testWebSearchConnection, webSearchExecutor } from './index'
 
 const mockGetExtensionSettings = vi.mocked(getExtensionSettings)
 const mockGetSettingsState = vi.mocked(settingsStore.getState)
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i)
+    if (unit >= 0xd800 && unit <= 0xdbff && !(text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff)) {
+      return true
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff && !(text.charCodeAt(i - 1) >= 0xd800 && text.charCodeAt(i - 1) <= 0xdbff)) {
+      return true
+    }
+  }
+  return false
+}
 
 describe('webSearchExecutor', () => {
   beforeEach(() => {
@@ -206,6 +247,95 @@ describe('webSearchExecutor', () => {
     } as ReturnType<typeof getExtensionSettings>)
 
     await expect(webSearchExecutor({ query: 'provider failure' }, {})).rejects.toThrow('Tavily unavailable')
+  })
+
+  it('re-runs the upstream when a filter changes instead of reusing the old cached results', async () => {
+    mockGetExtensionSettings.mockReturnValue({
+      webSearch: {
+        provider: 'querit',
+        queritApiKey: 'querit-key',
+        queritMaxResults: 5,
+        queritTimeRange: 'd1',
+      },
+    } as ReturnType<typeof getExtensionSettings>)
+
+    const first = await webSearchExecutor({ query: 'same question' }, {})
+    expect(first.searchResults[0].title).toBe('Querit 5 d1')
+
+    // Same question, new filter (last year, ten results): must produce a fresh upstream request.
+    mockGetExtensionSettings.mockReturnValue({
+      webSearch: {
+        provider: 'querit',
+        queritApiKey: 'querit-key',
+        queritMaxResults: 10,
+        queritTimeRange: 'y1',
+      },
+    } as ReturnType<typeof getExtensionSettings>)
+
+    const second = await webSearchExecutor({ query: 'same question' }, {})
+    expect(second.searchResults[0].title).toBe('Querit 10 y1')
+  })
+
+  it('submits the upstream only once for concurrent calls with identical settings and query', async () => {
+    mockGetExtensionSettings.mockReturnValue({
+      webSearch: { provider: 'bing', tavilyApiKey: '' },
+    } as ReturnType<typeof getExtensionSettings>)
+
+    bingSearchMock.mockClear()
+    bingNewsSearchMock.mockClear()
+
+    const results = await Promise.all([
+      webSearchExecutor({ query: 'parallel query' }, {}),
+      webSearchExecutor({ query: 'parallel query' }, {}),
+      webSearchExecutor({ query: 'parallel query' }, {}),
+    ])
+
+    expect(bingSearchMock).toHaveBeenCalledTimes(1)
+    expect(results.every((r) => r.searchResults[0].title === 'Bing Result')).toBe(true)
+  })
+
+  it('does not cache a business refusal and retries successfully after the upstream recovers', async () => {
+    mockGetExtensionSettings.mockReturnValue({
+      webSearch: { provider: 'tavily', tavilyApiKey: 'failing-key' },
+    } as ReturnType<typeof getExtensionSettings>)
+
+    // First attempt: the upstream refuses and the failure must propagate.
+    await expect(webSearchExecutor({ query: 'retry query' }, {})).rejects.toThrow('Tavily unavailable')
+
+    // The service recovers with a working key; the earlier refusal must not be replayed.
+    mockGetExtensionSettings.mockReturnValue({
+      webSearch: { provider: 'tavily', tavilyApiKey: 'working-key' },
+    } as ReturnType<typeof getExtensionSettings>)
+    const recovered = await webSearchExecutor({ query: 'retry query' }, {})
+    expect(recovered.searchResults[0].title).toBe('Tavily Result')
+  })
+
+  it('keeps a genuine empty result as a normal successful (empty) response', async () => {
+    mockGetExtensionSettings.mockReturnValue({
+      webSearch: { provider: 'bing', tavilyApiKey: '' },
+    } as ReturnType<typeof getExtensionSettings>)
+    bingSearchMock.mockResolvedValueOnce({ items: [] })
+    bingNewsSearchMock.mockResolvedValueOnce({ items: [] })
+
+    const result = await webSearchExecutor({ query: 'no matches at all' }, {})
+    expect(result.query).toBe('no matches at all')
+    expect(result.searchResults).toEqual([])
+  })
+
+  it('truncates snippets on a visible character boundary without splitting emoji', async () => {
+    mockGetExtensionSettings.mockReturnValue({
+      webSearch: { provider: 'bing', tavilyApiKey: '' },
+    } as ReturnType<typeof getExtensionSettings>)
+    const emoji = '😀'.repeat(200)
+    bingSearchMock.mockResolvedValueOnce({
+      items: [{ title: 'Emoji title', snippet: `plain ${emoji} tail`, link: 'https://example.com' }],
+    })
+
+    const result = await webSearchExecutor({ query: 'emoji query' }, {})
+    const snippet = result.searchResults[0].snippet
+    expect(snippet.length).toBeLessThanOrEqual(150)
+    // No lone surrogate survives the visible-character boundary cut.
+    expect(hasLoneSurrogate(snippet)).toBe(false)
   })
 })
 
