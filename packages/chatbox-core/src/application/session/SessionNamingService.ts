@@ -16,6 +16,7 @@ import type { SessionHeader } from '../../ports/session-read-model'
 import type { Language, Message, ModelProvider, SessionSettings, Settings } from '../../types'
 import type { SessionUseCasePort } from './session-use-case-port'
 import { SessionNotFoundError } from './SessionWriteCoordinator'
+import { hashMessageProjection } from '../../session/message-projection-fingerprint'
 
 export interface ScheduledNameGeneration {
   cancel(): void
@@ -258,7 +259,9 @@ export class SessionNamingService {
     try {
       const model = await this.dependencies.models.createModel(settings)
       const language = locale ?? globalSettings.language
-      const prompt = nameConversation(await this.namingMessages(session), this.dependencies.getLanguageName(language))
+      const namingMessages = await this.namingMessages(session)
+      const expectedNamingFingerprint = hashMessageProjection(namingMessages)
+      const prompt = nameConversation(namingMessages, this.dependencies.getLanguageName(language))
       const result = await model.chat(await this.dependencies.toModelMessages(prompt, model), {
         sessionId,
       })
@@ -271,6 +274,12 @@ export class SessionNamingService {
       if (!name) return false
       const current = await this.dependencies.sessions.getSessionHeader(sessionId)
       if (!current || namingIdentity(current) !== expectedIdentity || !canWrite(current)) return false
+      if (this.confirmedNameChanged(session, current, mode)) return false
+      const currentNamingRead = await this.dependencies.sessions.readSessionNamingMessages({
+        sessionId,
+        expectedRevision: current.revision,
+      })
+      if (hashMessageProjection(currentNamingRead?.messages ?? []) !== expectedNamingFingerprint) return false
       return await this.writeGeneratedName(session, name, mode, canWrite !== ALWAYS_ELIGIBLE)
     } catch (error: unknown) {
       // A commit after the header read stales the naming snapshot; a later scheduling pass retries it.
@@ -288,6 +297,20 @@ export class SessionNamingService {
       expectedRevision: source.revision,
     })
     return read?.messages ?? []
+  }
+
+  private confirmedNameChanged(
+    source: SessionHeaderRead,
+    current: SessionHeaderRead,
+    mode: GeneratedNameWriteMode
+  ): boolean {
+    if (mode === 'name-and-thread') {
+      return (
+        current.header.name !== source.header.name ||
+        current.header.threadName !== source.header.threadName
+      )
+    }
+    return current.header.threadName !== source.header.threadName
   }
 
   private async writeGeneratedName(

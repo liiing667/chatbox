@@ -32,6 +32,7 @@ import type {
   SessionTokenCacheResult,
   SessionTranscriptPage,
   SessionTranscriptRequest,
+  SessionTitleContextRequest,
 } from '@chatbox/core/ports'
 import type { MessageRowStatus, SessionRecordV2 } from '@chatbox/core/session/session-tree'
 
@@ -497,6 +498,10 @@ export class SQLiteSessionRowStore implements SessionRowStorePort {
 
   readMessages(request: SessionMessagesRequest): Promise<SessionMessagesSnapshot | null> {
     return this.store.readMessages(request)
+  }
+
+  readTitleContext(request: SessionTitleContextRequest) {
+    return this.store.readTitleContext(request)
   }
 
   writeRows(snapshot: SessionRowSnapshot, expectedRevision?: number | null): Promise<void> {

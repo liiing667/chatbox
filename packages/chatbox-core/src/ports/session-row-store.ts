@@ -11,6 +11,7 @@ import type {
 } from '../session/session-tree/types'
 import type { SessionTextTokenRead, SessionTextTokenStorePort } from './session-text-tokens'
 import type { SessionRowTransferPort } from './session-row-transfer'
+import type { SessionTitleContextPage, SessionTitleContextRequest } from './session-title-context'
 
 export interface SessionRows {
   sessionId: string
@@ -91,6 +92,7 @@ export type SessionRowStoreOperation =
   | 'read-transcript'
   | 'read-thread-page'
   | 'read-messages'
+  | 'read-title-context'
   | 'write-rows'
   | 'apply-diff'
   | 'delete-rows'
@@ -149,6 +151,8 @@ export interface SessionRowStorePort
   readThreadsPage?(request: SessionThreadPageRequest): Promise<SessionThreadPage | null>
   /** Returns rows in deduplicated request order, across active, archived and fork paths. */
   readMessages(request: SessionMessagesRequest): Promise<SessionMessagesSnapshot | null>
+  /** Reads only bounded title excerpts so large message bodies never cross this boundary. */
+  readTitleContext?(request: SessionTitleContextRequest): Promise<SessionTitleContextPage | null>
   /** Replaces rows and commit metadata atomically. Callers keep the snapshot immutable until the write settles. */
   writeRows(snapshot: SessionRowSnapshot, expectedRevision?: number | null): Promise<void>
   /** Applies a diff and publishes its commit metadata atomically. */

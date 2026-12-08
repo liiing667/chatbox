@@ -1,4 +1,5 @@
 import type { SessionCompactionOperation } from '../../ports/session-structure-command'
+import { hashMessageProjection } from '../../session/message-projection-fingerprint'
 import {
   assertNewMessages,
   emptyStructurePlan,
@@ -43,6 +44,15 @@ export async function planCompactionStructure(
 ): Promise<StructurePlan> {
   const empty = () => emptyStructurePlan(reader)
   if (operation.abortSignal?.aborted) return empty()
+  // Verify exactly the messages covered by the generated summary. A revision
+  // caused by a new message after the boundary or an unrelated thread must not
+  // invalidate the old prefix compaction; an edit inside coverage must.
+  if (operation.coverageFingerprint !== undefined) {
+    const coverageIds = operation.coverageMessageIds ?? operation.pathMessageIds
+    const coverageRows = await reader.messages(coverageIds)
+    const currentFingerprint = hashMessageProjection(coverageRows.map((row) => row.message))
+    if (currentFingerprint !== operation.coverageFingerprint) return empty()
+  }
   const boundary = await readMetadata(reader, operation.coverage.boundaryMessageId)
   if (!boundary || boundary.threadId !== operation.threadId) return empty()
   const thread = await reader.thread(boundary.threadId)

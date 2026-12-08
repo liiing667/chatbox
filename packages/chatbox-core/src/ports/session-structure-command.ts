@@ -72,6 +72,9 @@ export interface SessionCompactionOperation {
   summary: Message
   coverage: CompactionCoverage
   pathMessageIds: readonly string[]
+  /** Exact message ids and content fingerprint covered by the generated summary. */
+  coverageMessageIds?: readonly string[]
+  coverageFingerprint?: string
   createdAt: number
   /** Cancellation is checked inside the command owner, before publishing rows. */
   abortSignal?: AbortSignal

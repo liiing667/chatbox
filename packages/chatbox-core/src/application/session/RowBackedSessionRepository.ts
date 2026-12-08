@@ -60,6 +60,10 @@ import type { SessionRowWriteQueue } from './SessionRowWriteQueue'
 import { SessionNotFoundError } from './SessionWriteCoordinator'
 import { planBackgroundFollowUp } from './session-background-command'
 import { emptySessionCommandPlan, planSessionCommand, type SessionCommandPlan } from './session-command'
+import {
+  contentPartsChanged,
+  invalidateCompactionCoverageForEditedMessage,
+} from './session-compaction-invalidation'
 import { planCompactionStructure } from './session-compaction-command'
 import { prepareSessionCopyShape } from './session-copy-shape'
 import { planForkStructure } from './session-fork-command'
@@ -481,6 +485,33 @@ export class RowBackedSessionRepository implements SessionRowRepositoryPort {
       }
       cursor = rows.at(-1)?.activeChildId ?? null
     }
+    const titleContext = await this.rows.readTitleContext?.({
+      sessionId: request.sessionId,
+      messageIds: ids,
+      expectedRevision: commit.revision,
+    })
+    if (titleContext) {
+      const header = {
+        ...sessionRowHeader(commit.record),
+        threadName: reader.activeThread.name ?? undefined,
+      }
+      return {
+        header,
+        revision: titleContext.revision,
+        messages: titleContext.excerpts.map((excerpt) => ({
+          id: excerpt.messageId,
+          role: excerpt.role,
+          contentParts: [
+            {
+              type: 'text' as const,
+              text: excerpt.truncated
+                ? `${excerpt.text}\n…[title excerpt truncated; the complete message remains in storage]`
+                : excerpt.text,
+            },
+          ],
+        })),
+      }
+    }
     return this.readSessionMessages({ ...request, messageIds: ids })
   }
 
@@ -831,6 +862,16 @@ export class RowBackedSessionRepository implements SessionRowRepositoryPort {
           command,
           selected
         )
+        if (command.type === 'update' && plan.diff.messages.upsert.length === 1) {
+          const updated = plan.diff.messages.upsert[0]
+          const previous = selected.find((row) => row.messageId === command.messageId)
+          if (
+            previous &&
+            contentPartsChanged(previous.message.contentParts, updated.message.contentParts)
+          ) {
+            await invalidateCompactionCoverageForEditedMessage(reader, plan, command.messageId)
+          }
+        }
       }
       return { kind: 'rows', delta: await this.commitPlan(commit, reader.activeThread, plan) }
     })

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { selectContextEntries } from '@shared/context/builder'
 import { SESSION_TEXT_TOKEN_VERSION, type SessionTextTokenResult } from '../../ports/session-text-tokens'
 import { SessionWriteConflictError } from '../../ports/session-repository'
 import { SessionRowConflictError } from '../../ports/session-row-store'
@@ -47,16 +48,21 @@ describe('row-only session repository', () => {
     expect(await records.getRecord('s')).toBeNull()
   })
 
-  it('reads only four naming bodies after screening system rows as metadata', async () => {
+  it('reads only four bounded naming excerpts after screening system rows as metadata', async () => {
     const { repository, rows } = setup()
     const values = Array.from({ length: 205 }, (_, index) => message(`system-${index}`, 'system'))
     values.push(...Array.from({ length: 8 }, (_, index) => message(`turn-${index}`, index % 2 ? 'assistant' : 'user')))
     await repository.createSessionRows({ id: 's', name: 'Rows' }, values)
-    const read = vi.spyOn(rows, 'readMessages')
+    const readMessages = vi.spyOn(rows, 'readMessages')
+    const readTitleContext = vi.spyOn(rows, 'readTitleContext')
     const result = await repository.readSessionNamingMessages({ sessionId: 's', expectedRevision: 1 })
     expect(result?.messages.map((message) => message.id)).toEqual(['turn-0', 'turn-1', 'turn-2', 'turn-3'])
-    expect(read).toHaveBeenCalledOnce()
-    expect(read.mock.calls[0][0].messageIds).toHaveLength(4)
+    expect(readTitleContext).toHaveBeenCalledOnce()
+    expect(readTitleContext.mock.calls[0][0].messageIds).toHaveLength(4)
+    expect(readMessages).not.toHaveBeenCalled()
+    expect(
+      result?.messages.map((msg) => (msg.contentParts[0]?.type === 'text' ? msg.contentParts[0].text : ''))
+    ).toEqual(['turn-0', 'turn-1', 'turn-2', 'turn-3'])
   })
 
   it.each(['generation control', 'naming'] as const)(
@@ -351,5 +357,63 @@ describe('row-only session repository', () => {
     expect(events).toEqual(['old-meta-deleted', 'created'])
     expect(await records.getRecord('s')).toBeNull()
     expect((await repository.getSessionHeader('s'))?.header.name).toBe('After')
+  })
+
+  it('invalidates a committed summary checkpoint when covered body content is revised', async () => {
+    const { repository } = setup()
+    const user = message('u1', 'user')
+    user.contentParts = [{ type: 'text', text: 'OLD_COVERED_BODY' }]
+    const assistant = message('a1', 'assistant')
+    assistant.contentParts = [{ type: 'text', text: 'OLD_ANSWER' }]
+    await repository.createSessionRows({ id: 's', name: 'Rows', type: 'chat' } as SessionHeader, [
+      user,
+      assistant,
+    ])
+
+    const summary: Message = {
+      id: 'summary-1',
+      role: 'assistant',
+      isSummary: true,
+      timestamp: 3,
+      contentParts: [{ type: 'text', text: 'OLD_SUMMARY' }],
+    }
+    const committed = await repository.executeSessionCommand('s', {
+      type: 'structure',
+      operation: {
+        action: 'compaction-commit',
+        threadId: 's',
+        summary,
+        coverage: { kind: 'conversation', boundaryMessageId: 'a1' },
+        pathMessageIds: ['u1', 'a1'],
+        createdAt: 4,
+      },
+    })
+    expect(committed.delta.structureResult?.applied).toBe(true)
+
+    await repository.executeSessionCommand('s', {
+      type: 'update',
+      messageId: 'u1',
+      updater: (current) => ({
+        ...current,
+        contentParts: [{ type: 'text', text: 'NEW_COVERED_BODY' }],
+      }),
+    })
+
+    const source = await repository.getSessionContextSource({ sessionId: 's', maxContextMessageCount: 80 })
+    const selected = selectContextEntries(source?.candidateMessages ?? [], {
+      compactionPoints: source?.compactionPoints,
+      maxContextMessageCount: 80,
+    })
+    const contextText = JSON.stringify(selected)
+    expect(source?.compactionPoints).toEqual([])
+    expect(contextText).toContain('NEW_COVERED_BODY')
+    expect(contextText).not.toContain('OLD_SUMMARY')
+
+    const stored = await repository.readSessionMessages({ sessionId: 's', messageIds: ['u1', 'summary-1'] })
+    expect(stored?.messages.map((message) => message.id)).toEqual(['u1'])
+    expect(stored?.messages[0]?.contentParts[0]).toMatchObject({
+      type: 'text',
+      text: 'NEW_COVERED_BODY',
+    })
   })
 })

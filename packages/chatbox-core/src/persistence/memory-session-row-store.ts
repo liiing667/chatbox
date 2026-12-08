@@ -36,6 +36,11 @@ import type {
   SessionTranscriptPage,
   SessionTranscriptRequest,
 } from '../ports/session-transcript-source'
+import {
+  TITLE_CONTEXT_EXCERPT_CODE_POINTS,
+  type SessionTitleContextPage,
+  type SessionTitleContextRequest,
+} from '../ports/session-title-context'
 import { deriveMessageFacts } from '../session/message-facts'
 import type { MessageRow, MessageRowMetadata, MessageRowStatus, ThreadRow } from '../session/session-tree/types'
 import { throwIfAborted } from '../utils/abort'
@@ -469,6 +474,35 @@ export class InMemorySessionRowStore implements SessionRowStorePort {
       if (error instanceof SessionRowConflictError) throw error
       throw new SessionRowStoreError('read-messages', error, request.sessionId)
     }
+  }
+
+  async readTitleContext(request: SessionTitleContextRequest): Promise<SessionTitleContextPage | null> {
+    const state = this.sessions.get(request.sessionId)
+    assertSessionReadRevision(request, this.revisions.get(request.sessionId) ?? null)
+    if (!state) return null
+    const limit = request.excerptCodePoints ?? TITLE_CONTEXT_EXCERPT_CODE_POINTS
+    const excerpts = [...new Set(request.messageIds)].slice(0, 4).flatMap((messageId) => {
+      const row = state.messages.get(messageId)
+      if (!row) return []
+      const text = row.message.contentParts
+        .filter((part) => part.type === 'text')
+        .map((part) => (part.type === 'text' ? part.text : ''))
+        .join('\n')
+      const codePoints = Array.from(text)
+      return [{
+        messageId,
+        role: row.message.role,
+        text: codePoints.slice(0, limit).join(''),
+        originalTextLength: codePoints.length,
+        truncated: codePoints.length > limit,
+      }]
+    })
+    const page: SessionTitleContextPage = {
+      revision: state.revision,
+      excerpts,
+      responseBytes: new TextEncoder().encode(JSON.stringify(excerpts)).byteLength,
+    }
+    return page
   }
 
   private tokenKey(source: Pick<SessionTextTokenSource, 'sessionId' | 'messageId' | 'payloadId'>, tokenizer: string) {

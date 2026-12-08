@@ -16,6 +16,7 @@ import type {
   CompactionRunOptions,
   CompactionServiceResult,
 } from './compaction-types'
+import { hashMessageProjection } from '../../session/message-projection-fingerprint'
 
 export interface CompactionSessionPort extends SessionContextRepositoryPort {
   getSessionHeader(sessionId: string): Promise<SessionHeaderRead | null>
@@ -315,6 +316,8 @@ export class CompactionService {
           summary: summaryMessage,
           coverage: plan.coverage,
           pathMessageIds: plan.pathMessageIds,
+          coverageMessageIds: plan.messages.map((message) => message.id),
+          coverageFingerprint: hashMessageProjection(plan.messages),
           createdAt: this.now(),
           abortSignal: options.abortSignal,
         })

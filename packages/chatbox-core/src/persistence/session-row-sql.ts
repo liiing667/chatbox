@@ -67,6 +67,7 @@ import {
   sqlTranscriptReader,
   withSqlTranscriptCommit,
 } from './session-transcript-sql'
+import { readSqlTitleContext } from './session-title-context-sql'
 import { ThreadLinksCache } from './thread-links-cache'
 
 export type SessionRowSqlBindValue = string | number | null
@@ -811,6 +812,10 @@ export class SqlSessionRowStore implements SessionRowStorePort {
         this.boundedReads
       )
     )
+  }
+
+  async readTitleContext(request: import('../ports/session-title-context').SessionTitleContextRequest) {
+    return this.run('read-title-context', request.sessionId, () => readSqlTitleContext(this.database, request))
   }
 
   async readCommit(sessionId: string) {

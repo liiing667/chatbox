@@ -54,6 +54,7 @@ export * from './session-transcript-source'
 
 export * from './session-row-relations'
 export * from './session-row-repository'
+export * from './session-title-context'
 
 export * from './session-token-source'
 export * from './session-branch-source'
