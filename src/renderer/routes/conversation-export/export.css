@@ -1,0 +1,27 @@
+/*
+ * Headless PNG export/viewer documents. The offscreen capture window and the
+ * streaming viewer must not show scrollbars: they would consume content width
+ * and shift the 1:1 CSS-pixel-to-image-pixel mapping. Scrolling still works.
+ */
+
+#conversation-export-root,
+.conversation-png-viewer-root {
+  scrollbar-width: none;
+}
+
+#conversation-export-root::-webkit-scrollbar,
+.conversation-png-viewer-root::-webkit-scrollbar {
+  display: none;
+}
+
+html:has(#conversation-export-root),
+html:has(.conversation-png-viewer-root) {
+  overflow-y: auto;
+  scrollbar-width: none;
+  background: #ffffff;
+}
+
+html:has(#conversation-export-root)::-webkit-scrollbar,
+html:has(.conversation-png-viewer-root)::-webkit-scrollbar {
+  display: none;
+}

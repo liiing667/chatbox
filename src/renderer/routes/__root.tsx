@@ -64,6 +64,18 @@ function getSessionIdFromPathname(pathname: string): string | null {
   return sessionId && sessionId !== 'new' ? sessionId : null
 }
 
+/**
+ * Routes that render a standalone, chrome-free document (offscreen PNG export
+ * and its streaming viewer). They must not include the sidebar, title bar, or
+ * modals, because the offscreen capture measures and screenshots the whole
+ * document body.
+ */
+const HEADLESS_ROUTE_PREFIXES = ['/conversation-export/', '/conversation-png-viewer/']
+
+function isHeadlessRoute(pathname: string): boolean {
+  return HEADLESS_ROUTE_PREFIXES.some((prefix) => pathname.startsWith(prefix))
+}
+
 import { initOnboardingStore, onboardingStore } from '@/stores/onboardingStore'
 import * as premiumActions from '@/stores/premiumActions'
 import * as settingActions from '@/stores/settingActions'
@@ -346,6 +358,13 @@ function Root() {
       document.documentElement.removeAttribute('data-need-room-for-mac-controls')
     }
   }, [needRoomForMacWindowControls])
+
+  // PNG export/viewer documents render without application chrome so the
+  // offscreen capture measures only the conversation document itself. Every
+  // hook above still runs; only the rendered tree changes for these routes.
+  if (isHeadlessRoute(location.pathname)) {
+    return <Outlet />
+  }
 
   return (
     <Box

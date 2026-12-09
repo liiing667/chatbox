@@ -2,6 +2,10 @@ import type { BuiltInBrowserTabs } from './built-in-browser'
 
 export interface ElectronIPC {
   invoke: (channel: string, ...args: any[]) => Promise<any>
+  /** Subscribe to conversation PNG export progress; returns an unsubscribe fn. */
+  onConversationPngProgress: (
+    callback: (payload: { token: string; rowsEncoded: number; totalRows: number }) => void
+  ) => () => void
   getPathForFile: (file: File) => string
   onSystemThemeChange: (callback: () => void) => () => void
   onWindowMaximizedChanged: (callback: (_: Electron.IpcRendererEvent, windowMaximized: boolean) => void) => () => void

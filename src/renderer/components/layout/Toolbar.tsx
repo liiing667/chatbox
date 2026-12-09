@@ -10,6 +10,7 @@ import {
   IconDots,
   IconHistory,
   IconId,
+  IconPhoto,
   IconLayoutSidebarRight,
   IconSettings,
   IconTrash,
@@ -31,6 +32,7 @@ import {
   subscribeSessionCopies,
 } from '@/stores/session/crud'
 import { exportSessionJson } from '@/stores/session/export'
+import { exportConversationAsPng } from '@/packages/conversation-png-export'
 import * as toastActions from '@/stores/toastActions'
 import { useUIStore } from '@/stores/uiStore'
 import ActionMenu, { type ActionMenuItemProps, type ActionMenuProps } from '../ActionMenu'
@@ -69,6 +71,10 @@ export function SessionMenu({
   const handleExportAndSave = () => {
     NiceModal.show('export-chat')
   }
+  const handleExportPng = useCallback(() => {
+    const safeName = (session.name || session.id || 'conversation').replace(/[\\/:*?"<>|]/g, '_')
+    void exportConversationAsPng(sessionId, `${safeName}.png`)
+  }, [session.name, session.id, sessionId])
   const handleSessionClean = () => {
     void clearSession(sessionId)
   }
@@ -158,6 +164,11 @@ export function SessionMenu({
       icon: IconDeviceFloppy,
       testId: TestId.session.export,
       onClick: handleExportAndSave,
+    },
+    {
+      text: t('Export as PNG'),
+      icon: IconPhoto,
+      onClick: handleExportPng,
     },
     ...(process.env.NODE_ENV === 'development'
       ? [

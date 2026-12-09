@@ -2,6 +2,7 @@
 /* eslint no-unused-vars: off */
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { ElectronIPC } from 'src/shared/electron-types'
+import { CONVERSATION_PNG_CHANNELS } from 'src/shared/conversation-png'
 
 // export type Channels = 'ipc-example';
 
@@ -40,6 +41,12 @@ ipcRenderer.on('navigate-to', (_event, path: string) => {
 
 const electronHandler: ElectronIPC = {
   invoke: ipcRenderer.invoke,
+  onConversationPngProgress: (callback) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: unknown) =>
+      callback(payload as { token: string; rowsEncoded: number; totalRows: number })
+    ipcRenderer.on(CONVERSATION_PNG_CHANNELS.progress, listener)
+    return () => ipcRenderer.removeListener(CONVERSATION_PNG_CHANNELS.progress, listener)
+  },
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
   onSystemThemeChange: (callback: () => void) => {
     ipcRenderer.on('system-theme-updated', callback)
