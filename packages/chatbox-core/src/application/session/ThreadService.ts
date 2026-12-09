@@ -1,3 +1,4 @@
+import { v5 as uuidv5 } from 'uuid'
 import type { SessionHeader, SessionThread } from '../../types'
 import type { SessionStructureResult, SessionThreadOperation } from '../../ports/session-structure-command'
 import type { SessionUseCasePort } from './session-use-case-port'
@@ -20,7 +21,23 @@ export interface ThreadServiceDependencies {
   getLiveMessageIds?(sessionId: string): ReadonlySet<string>
   subscribeGenerationRuntime?(listener: () => void): () => void
   cancelMessageIds?(sessionId: string, messageIds: string[]): void
-  copyThread(source: { sessionId: string; threadId: string; expectedRevision: number }): Promise<SessionHeader>
+  copyThread(source: {
+    sessionId: string
+    threadId: string
+    expectedRevision: number
+    targetSessionId: string
+  }): Promise<SessionHeader>
+  deleteSession?(sessionId: string): Promise<void>
+  restoreThread?(request: {
+    fromSessionId: string
+    toSessionId: string
+    threadId: string
+  }): Promise<{ threadId: string }>
+}
+
+/** Stable target identity makes an interrupted or retried move idempotent. */
+export function movedThreadTargetId(sessionId: string, threadId: string): string {
+  return uuidv5(`${sessionId}\u0000move-thread\u0000${threadId}`, uuidv5.URL)
 }
 
 /**
@@ -29,6 +46,8 @@ export interface ThreadServiceDependencies {
  * caller instead of being performed here.
  */
 export class ThreadService {
+  private readonly moveTails = new Map<string, Promise<unknown>>()
+
   constructor(private readonly dependencies: ThreadServiceDependencies) {}
 
   private cancellationIds(
@@ -154,27 +173,182 @@ export class ThreadService {
     ).applied
   }
 
-  async moveToConversation(sessionId: string, threadId: string): Promise<string | null> {
+  /**
+   * Moves selected archived threads into their own conversations.
+   *
+   * The operation is all-or-nothing: every selected thread gets exactly one
+   * published target, and only then are the source threads removed in one
+   * revision-fenced command. Any copy or source-deletion failure removes the
+   * targets again so the source history is retained instead of leaving a
+   * half-moved duplicate behind.
+   *
+   * Target ids are derived from the source session and thread identities, so a
+   * retry after a crash or a re-opened app reuses the published copies instead
+   * of creating another set.
+   */
+  moveManyToConversations(sessionId: string, threadIds: string[]): Promise<string[] | null> {
+    const key = `${sessionId}\u0000${[...new Set(threadIds)].sort().join('\u0000')}`
+    const previous = this.moveTails.get(key) ?? Promise.resolve()
+    const run = previous.then(() => this.moveManyUnlocked(sessionId, threadIds))
+    const tail = run.then(
+      () => undefined,
+      () => undefined
+    )
+    this.moveTails.set(key, tail)
+    void tail.then(() => {
+      if (this.moveTails.get(key) === tail) this.moveTails.delete(key)
+    })
+    return run
+  }
+
+  private async moveManyUnlocked(sessionId: string, threadIds: string[]): Promise<string[] | null> {
     const source = await this.dependencies.sessions.getSessionHeader(sessionId)
     if (!source) return null
-    const targetThreadId = threadId
-    const target = await this.dependencies.sessions.readSessionThread({
-      sessionId,
-      threadId: targetThreadId,
-      expectedRevision: source.revision,
+    const ids = [...new Set(threadIds)]
+    if (!ids.length) return []
+    const targets = ids.map((threadId) => movedThreadTargetId(sessionId, threadId))
+    const resolvedTargets = [...targets]
+    const present: Array<{ threadId: string; targetSessionId: string }> = []
+    for (let index = 0; index < ids.length; index += 1) {
+      const thread = await this.dependencies.sessions.readSessionThread({
+        sessionId,
+        threadId: ids[index],
+        expectedRevision: source.revision,
+      })
+      if (thread) {
+        present.push({ threadId: ids[index], targetSessionId: targets[index] })
+        continue
+      }
+      // A thread that is already gone may only be treated as moved when its
+      // deterministic target exists; otherwise this is a foreign/stale request.
+      const target = await this.dependencies.sessions.getSessionHeader(targets[index])
+      if (!target) throw new Error(`Thread ${ids[index]} is missing and has no published target`)
+    }
+    const created: string[] = []
+    const cleanup = async () => {
+      // Never remove a target whose source thread is already gone: that target
+      // may be the only surviving copy from an earlier interrupted attempt.
+      for (const targetId of [...new Set(created)]) {
+        try {
+          await this.dependencies.deleteSession?.(targetId)
+        } catch (error) {
+          console.warn('Failed to roll back a moved conversation target:', error)
+        }
+      }
+    }
+    try {
+      for (const item of present) {
+        const existing = await this.dependencies.sessions.getSessionHeader(item.targetSessionId)
+        if (existing) {
+          // A target from an interrupted attempt may predate source edits.
+          // Rebuild it from the current source revision instead of completing
+          // the move with stale content.
+          await this.dependencies.deleteSession?.(item.targetSessionId)
+        }
+        const copied = await this.dependencies.copyThread({
+          sessionId,
+          threadId: item.threadId,
+          expectedRevision: source.revision,
+          targetSessionId: item.targetSessionId,
+        })
+        created.push(copied.id)
+        resolvedTargets[ids.indexOf(item.threadId)] = copied.id
+      }
+      if (present.length) {
+        await this.execute(sessionId, {
+          action: 'thread-delete-many',
+          threadIds: present.map((item) => item.threadId),
+          expectedRevision: source.revision,
+        })
+      }
+      return resolvedTargets
+    } catch (error) {
+      await cleanup()
+      throw error
+    }
+  }
+
+  moveToConversation(sessionId: string, threadId: string): Promise<string | null> {
+    const key = `${sessionId}\u0000${threadId}`
+    const previous = this.moveTails.get(key) ?? Promise.resolve()
+    const run = previous.then(() => this.moveOneUnlocked(sessionId, threadId))
+    const tail = run.then(
+      () => undefined,
+      () => undefined
+    )
+    this.moveTails.set(key, tail)
+    void tail.then(() => {
+      if (this.moveTails.get(key) === tail) this.moveTails.delete(key)
     })
-    if (!target) return null
-    const copied = await this.dependencies.copyThread({
-      sessionId,
-      threadId: targetThreadId,
-      expectedRevision: source.revision,
-    })
-    await this.execute(sessionId, {
-      action: 'thread-delete',
-      threadId: targetThreadId,
-      expectedRevision: source.revision,
-    })
-    return copied.id
+    return run
+  }
+
+  private async moveOneUnlocked(sessionId: string, threadId: string): Promise<string | null> {
+    const source = await this.dependencies.sessions.getSessionHeader(sessionId)
+    if (source?.activeThreadId === threadId) {
+      const targetSessionId = movedThreadTargetId(sessionId, threadId)
+      const existing = await this.dependencies.sessions.getSessionHeader(targetSessionId)
+      const thread = await this.dependencies.sessions.readSessionThread({
+        sessionId,
+        threadId,
+        expectedRevision: source.revision,
+      })
+      if (!thread) return existing ? targetSessionId : null
+      if (existing) await this.dependencies.deleteSession?.(targetSessionId)
+      const copied = await this.dependencies.copyThread({
+        sessionId,
+        threadId,
+        expectedRevision: source.revision,
+        targetSessionId,
+      })
+      try {
+        await this.execute(sessionId, {
+          action: 'thread-delete',
+          threadId,
+          expectedRevision: source.revision,
+          expectedCurrent: await this.dependencies.sessions.getCurrentThreadIdentity(sessionId),
+        })
+      } catch (error) {
+        try {
+          await this.dependencies.deleteSession?.(copied.id)
+        } catch (cleanupError) {
+          console.warn('Failed to roll back the moved conversation', cleanupError)
+        }
+        throw error
+      }
+      return copied.id
+    }
+    const targets = await this.moveManyToConversations(sessionId, [threadId])
+    return targets?.[0] ?? null
+  }
+
+  /**
+   * Reverses a published move. Restoring reads the target at undo time, so
+   * edits confirmed after the move travel back with the thread. The source
+   * session itself is read at undo time under its current revision, so undo
+   * never replaces newer edits there with the pre-move snapshot.
+   */
+  async undoMoveToConversations(sessionId: string, targetSessionIds: string[]): Promise<string[]> {
+    const restored: string[] = []
+    for (const targetSessionId of [...new Set(targetSessionIds)]) {
+      const target = await this.dependencies.sessions.getSessionHeader(targetSessionId)
+      if (!target) continue
+      if (!this.dependencies.restoreThread) throw new Error('Thread restore is unavailable')
+      const result = await this.dependencies.restoreThread({
+        fromSessionId: targetSessionId,
+        toSessionId: sessionId,
+        threadId: target.activeThreadId,
+      })
+      restored.push(result.threadId)
+    }
+    for (const targetSessionId of [...new Set(targetSessionIds)]) {
+      try {
+        await this.dependencies.deleteSession?.(targetSessionId)
+      } catch (error) {
+        console.warn('Failed to remove an undone move target:', error)
+      }
+    }
+    return restored
   }
 
   async moveCurrentToConversation(sessionId: string): Promise<string | null> {

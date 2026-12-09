@@ -12,6 +12,8 @@ export interface SessionMessageFacts {
   /** Capped at the prompt-cache confirmation threshold. */
   promptCacheChars: number
   hasToolCall: boolean
+  /** Any tool call that has not produced a result, including paused approvals. */
+  hasIncompleteToolCall?: boolean
   isForkMarker?: boolean
   hasFiles: boolean
   fileResourceKeys?: string[]

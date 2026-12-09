@@ -35,6 +35,11 @@ export type SessionThreadOperation =
       expectedCurrent?: CurrentThreadIdentity
       onlyEmpty?: boolean
     }
+  | {
+      action: 'thread-delete-many'
+      threadIds: string[]
+      expectedRevision: number
+    }
 
 export interface SessionMessageStructureGuard {
   action: SessionAction

@@ -46,7 +46,13 @@ import { cn } from '@/lib/utils'
 import platform from '@/platform'
 import { useSessionAgentMode } from '@/stores/session/agent-mode'
 import { removeMessage } from '@/stores/session/messages'
-import { moveThreadToConversations, removeThread, switchThread } from '@/stores/session/threads'
+import {
+  moveThreadToConversations,
+  removeThread,
+  switchThread,
+  undoMoveThreadsToConversations,
+} from '@/stores/session/threads'
+import * as toastActions from '@/stores/toastActions'
 import { useSessionActivity } from '@/stores/sessionActivityStore'
 import { settingsStore, useSettingsStore } from '@/stores/settingsStore'
 import { uiStore, useUIStore } from '@/stores/uiStore'
@@ -1206,10 +1212,22 @@ const ThreadLabel: FC<ThreadLabelProps> = memo(({ thread, sessionId, sessionMode
     void switchThread(sessionId, thread.id)
   }, [sessionId, thread.id])
 
-  const handleMoveToConversations = useCallback(() => {
+  const handleMoveToConversations = useCallback(async () => {
     if (!thread.id) return
-    void moveThreadToConversations(sessionId, thread.id)
-  }, [sessionId, thread.id])
+    try {
+      const target = await moveThreadToConversations(sessionId, thread.id)
+      if (target)
+        toastActions.add(t('Thread moved to a conversation'), 8000, {
+          label: t('Undo'),
+          onClick: () => {
+            void undoMoveThreadsToConversations(sessionId, [target])
+          },
+        })
+    } catch (error) {
+      console.error('Failed to move thread:', error)
+      toastActions.add(t('Failed to move thread'))
+    }
+  }, [sessionId, t, thread.id])
 
   const handleDeleteThread = useCallback(() => {
     if (!thread.id) return

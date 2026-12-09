@@ -27,6 +27,8 @@ const threadService = new ThreadService({
     for (const id of messageIds) rendererApplication.generationRuntime.requestAbort(sessionId, id, 'thread-changed')
   },
   copyThread: (source) => rendererApplication.sessions.copySessionThread(source),
+  deleteSession: (sessionId) => rendererApplication.sessions.deleteSession(sessionId),
+  restoreThread: (request) => rendererApplication.sessions.restoreThreadFromSession(request),
 })
 
 export function editThread(sessionId: string, threadId: string, newThread: Pick<Partial<SessionThread>, 'name'>) {
@@ -79,9 +81,30 @@ export async function compressAndCreateThread(sessionId: string, summary: string
   }
 }
 
-export async function moveThreadToConversations(sessionId: string, threadId: string) {
+export async function moveThreadToConversations(sessionId: string, threadId: string): Promise<string | null> {
   const newSessionId = await threadService.moveToConversation(sessionId, threadId)
   if (newSessionId) switchCurrentSession(newSessionId)
+  return newSessionId
+}
+
+/** Atomically moves selected archived threads; retries reuse their published targets. */
+export async function moveThreadsToConversations(
+  sessionId: string,
+  threadIds: string[]
+): Promise<string[] | null> {
+  const targets = await threadService.moveManyToConversations(sessionId, threadIds)
+  if (targets?.length) switchCurrentSession(targets[0])
+  return targets
+}
+
+/** Restores moved threads and removes their standalone conversations. */
+export async function undoMoveThreadsToConversations(
+  sessionId: string,
+  targetSessionIds: string[]
+): Promise<string[]> {
+  const restored = await threadService.undoMoveToConversations(sessionId, targetSessionIds)
+  if (restored.length) switchCurrentSession(sessionId)
+  return restored
 }
 
 export async function moveCurrentThreadToConversations(sessionId: string) {

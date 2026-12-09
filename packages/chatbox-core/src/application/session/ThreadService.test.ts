@@ -60,6 +60,10 @@ function createHarness(initial: Session) {
       fixture.publish('copied-session')
       return result.header
     },
+    deleteSession: async (sessionId) => {
+      await fixture.repository.deleteSession(sessionId)
+      fixture.sessions.delete(sessionId)
+    },
   })
   return {
     service,
@@ -287,7 +291,7 @@ describe('ThreadService', () => {
     })
     harness.beforeMessageUpdate((current) => ({ ...current, name: 'Concurrent edit' }))
     await expect(harness.service.moveToConversation('session-1', 'old')).rejects.toThrow('changed before')
-    expect(harness.copiedSource?.name).toBe('Old')
+    expect(harness.copiedSource).toBeUndefined()
     expect(harness.session.threads?.[0].id).toBe('old')
     expect(harness.session.name).toBe('Concurrent edit')
   })

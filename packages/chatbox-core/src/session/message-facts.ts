@@ -11,6 +11,9 @@ export function deriveMessageFacts(message: Message): SessionMessageFacts {
   // A compaction summary keeps the files it references readable, seeded and owned.
   const files = [...(message.files ?? []), ...(message.compactedFiles ?? [])]
   const links = [...(message.links ?? []), ...(message.compactedLinks ?? [])]
+  const hasIncompleteToolCall = message.contentParts.some(
+    (part) => part.type === 'tool-call' && (part.state === 'call' || part.state === 'paused')
+  )
   return {
     autoTitleEligible: isMessageEligibleForAutoTitle(message),
     role: message.role,
@@ -25,6 +28,7 @@ export function deriveMessageFacts(message: Message): SessionMessageFacts {
       )
     ),
     hasToolCall: message.contentParts.some((part) => part.type === 'tool-call'),
+    ...(hasIncompleteToolCall ? { hasIncompleteToolCall: true } : {}),
     isForkMarker: message.isForkMarker === true,
     hasFiles: Boolean(message.files?.length),
     paused: hasPendingPauseInteraction([message]),

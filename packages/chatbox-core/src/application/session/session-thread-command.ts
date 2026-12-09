@@ -68,6 +68,27 @@ export async function planThreadStructure(
     plan.result.applied = true
     return plan
   }
+  if (operation.action === 'thread-delete-many') {
+    if (operation.expectedRevision !== reader.revision)
+      throw new SessionWriteConflictError(reader.record.id, operation.expectedRevision, reader.revision)
+    let applied = false
+    for (const threadId of new Set(operation.threadIds)) {
+      const row = await reader.thread(threadId)
+      if (!row) continue
+      // Batch organization only moves history. Refusing the active thread keeps
+      // the operation all-or-nothing instead of silently promoting another one.
+      if (row.threadId === active.threadId) throw new Error('The active thread cannot be batch-organized')
+      plan.diff.deleteThreadMessages = [...(plan.diff.deleteThreadMessages ?? []), row.threadId]
+      plan.diff.threads.delete.push(row.threadId)
+      plan.result.affectedScopes = [
+        ...(plan.result.affectedScopes ?? []),
+        { type: 'thread', threadId: row.threadId },
+      ]
+      applied = true
+    }
+    plan.result.applied = applied
+    return plan
+  }
   const latest = await reader.latestArchivedThread()
   const archive = (now: number) => {
     const threadOrder = (latest?.threadOrder ?? -1) + 1

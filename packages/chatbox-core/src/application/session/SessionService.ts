@@ -6,7 +6,12 @@ import type { SessionConversationStateRequest } from '../../ports/session-row-re
 import type { SessionGenerationControlRequest } from '../../ports/session-row-repository'
 import type { SessionTokenPlanRequest, SessionTokenPageRequest } from '../../ports/session-token-source'
 import type { SessionCommandWriteOptions, SessionCommandWriteResult } from './SessionWriteCoordinator'
-import { SessionNotFoundError, type SessionWriteCoordinator } from './SessionWriteCoordinator'
+import {
+  SessionNotFoundError,
+  type SessionWriteCoordinator,
+} from './SessionWriteCoordinator'
+import { SessionWriteConflictError } from '../../ports/session-repository'
+import { SessionRowConflictError } from '../../ports/session-row-store'
 import type {
   SessionStructureOperation,
   SessionStructureResult,
@@ -575,13 +580,30 @@ export class SessionService {
     sessionId: string
     threadId: string
     expectedRevision: number
+    targetSessionId?: string
   }): Promise<SessionHeader> {
-    const { threadId, ...source } = request
-    return this.copySession({ ...source, scope: { type: 'thread', threadId } })
+    const { threadId, targetSessionId, ...source } = request
+    return this.copySession({ ...source, targetSessionId, scope: { type: 'thread', threadId } })
+  }
+
+  async restoreThreadFromSession(request: {
+    fromSessionId: string
+    toSessionId: string
+    threadId: string
+    expectedRevision?: number
+  }): Promise<{ sessionId: string; threadId: string; revision: number }> {
+    await this.initialize()
+    const restore = this.repository.restoreThreadFromSession
+    if (!restore) throw new Error('Thread restore is unavailable')
+    return restore.call(this.repository, request)
   }
 
   async copySession(
-    request: Pick<SessionCopyRequest, 'sessionId' | 'expectedRevision' | 'scope'> & { appendForkMarker?: boolean }
+    request: Pick<SessionCopyRequest, 'sessionId' | 'expectedRevision' | 'scope'> & {
+      appendForkMarker?: boolean
+      targetSessionId?: string
+      preferNativeCopy?: boolean
+    }
   ): Promise<SessionHeader> {
     await this.initialize()
     const createdAt = this.now()
@@ -595,17 +617,39 @@ export class SessionService {
         ? (sourceMeta.sortOrder + below.sortOrder) / 2
         : sourceMeta.sortOrder - 2000
       : createdAt
-    const result = await this.writes.copy(
-      {
-        sessionId: request.sessionId,
-        expectedRevision: request.expectedRevision,
-        scope: request.scope,
-        targetSessionId: this.options.createId(),
-        createdAt,
-        ...(request.appendForkMarker ? { appendForkMarkerId: this.options.createId() } : {}),
-      },
-      sortOrder
-    )
+    const targetSessionId = request.targetSessionId ?? this.options.createId()
+    const appendForkMarkerId = request.appendForkMarker ? this.options.createId() : undefined
+    let expectedRevision = request.expectedRevision
+    let result: SessionCommandWriteResult | undefined
+    for (let attempt = 0; attempt < 24 && !result; attempt += 1) {
+      try {
+        result = await this.writes.copy(
+          {
+            sessionId: request.sessionId,
+            expectedRevision,
+            scope: request.scope,
+            targetSessionId,
+            createdAt,
+            ...(appendForkMarkerId ? { appendForkMarkerId } : {}),
+            preferNativeCopy: request.preferNativeCopy ?? true,
+          },
+          sortOrder
+        )
+      } catch (error) {
+        const sourceConflict =
+          error instanceof SessionWriteConflictError ||
+          (error instanceof SessionRowConflictError && error.sessionId === request.sessionId)
+        if (!sourceConflict) throw error
+        // A live answer keeps committing rows while the snapshot is read.
+        // Re-read the fence and retry against the newest committed history; the
+        // target identity stays fixed so a retry cannot create a second copy.
+        const current = await this.repository.getSessionHeader(request.sessionId)
+        if (!current) throw error
+        expectedRevision = current.revision
+        await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 0 : 15))
+      }
+    }
+    if (!result) throw new Error(`Could not snapshot session ${request.sessionId}`)
     await this.publishCommandResult(result, true)
     if (result.meta)
       await this.events.publish({

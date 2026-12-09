@@ -8,6 +8,7 @@ import type {
   ThreadRow,
 } from '../../session/session-tree/types'
 import { validateSessionTree } from '../../session/session-tree/validate'
+import { snapshotInterruptedMessage } from './streaming-message-snapshot'
 
 export const copiedMessageId = (sessionId: string, messageId: string): string =>
   uuidv5(`${sessionId}\u0000message\u0000${messageId}`, uuidv5.URL)
@@ -44,7 +45,11 @@ export function copyThreadMetadata(
   }
 }
 
-function copyRow(row: MessageRow, sessionId: string, threadId: string): MessageRow {
+export function copyMessageRowMetadata(
+  row: MessageRowMetadata,
+  sessionId: string,
+  threadId: string
+): MessageRowMetadata {
   const id = (value: string | null) => (value === null ? null : copiedMessageId(sessionId, value))
   return {
     ...row,
@@ -62,8 +67,12 @@ function copyRow(row: MessageRow, sessionId: string, threadId: string): MessageR
       branchPointId: copiedMessageId(sessionId, row.fork.branchPointId),
       selectedBranchId: copiedBranchId(sessionId, row.fork.selectedBranchId),
     },
-    message: { ...row.message, id: copiedMessageId(sessionId, row.messageId) },
   }
+}
+
+function copyRow(row: MessageRow, sessionId: string, threadId: string): MessageRow {
+  const metadata = copyMessageRowMetadata(row, sessionId, threadId)
+  return { ...metadata, message: { ...row.message, id: metadata.messageId } }
 }
 
 /** The target becomes visible only after the source revision has been checked again. */
@@ -78,6 +87,8 @@ export async function stageSessionCopy(options: {
   mapThreadId: (threadId: string) => string
   transformActiveMessage?: (row: MessageRow) => MessageRow | null
   appendMessages?: MessageRow[]
+  /** Rewrite messages that were in flight when the copy was requested. */
+  snapshotStreaming?: boolean
   verifySource: () => Promise<void>
 }) {
   const { store, record } = options
@@ -90,7 +101,17 @@ export async function stageSessionCopy(options: {
       ? { session: record, threads: [] as ThreadRow[], messages: [] as MessageRowMetadata[] }
       : undefined
   const append = async (message: MessageRow) => {
-    const copied = copyRow(message, record.id, options.mapThreadId(message.threadId))
+    let copied = copyRow(message, record.id, options.mapThreadId(message.threadId))
+    if (
+      options.snapshotStreaming &&
+      (message.status === 'generating' || message.message.generating || message.facts?.hasIncompleteToolCall)
+    ) {
+      copied = {
+        ...copied,
+        status: 'settled',
+        message: snapshotInterruptedMessage(copied.message),
+      }
+    }
     if (transformed && copied.threadId === record.activeThreadId) {
       const { message: _body, ...metadata } = copied
       transformed.messages.push(metadata)
@@ -104,7 +125,15 @@ export async function stageSessionCopy(options: {
       expectedRevision: options.sourceRevision,
     })) {
       if (row.kind === 'thread') {
-        const thread = options.mapThread(row.thread)
+        let thread = options.mapThread(row.thread)
+        if (options.snapshotStreaming) {
+          if (thread.summary)
+            thread = {
+              ...thread,
+              summary: { ...thread.summary, generatingMessageCount: 0, pausedMessageCount: 0 },
+            }
+          if (thread.control) thread = { ...thread, control: { ...thread.control, generatingAssistantCount: 0 } }
+        }
         if (transformed && thread.threadId === record.activeThreadId) transformed.threads.push(thread)
         await candidate.appendThread(thread)
         continue

@@ -464,6 +464,12 @@ export class CurrentSessionRepository implements SessionRepositoryPort {
     return this.withForegroundSessionWork(() => this.getData().copySessionThreadRows(...args))
   }
 
+  restoreThreadFromSession(
+    ...args: Parameters<NonNullable<SessionRepositoryPort['restoreThreadFromSession']>>
+  ): Promise<{ sessionId: string; threadId: string; revision: number }> {
+    return this.withForegroundSessionWork(() => this.getData().restoreThreadFromSession(...args))
+  }
+
   createSessionRows(
     ...args: Parameters<SessionRepositoryPort['createSessionRows']>
   ): ReturnType<SessionRepositoryPort['createSessionRows']> {

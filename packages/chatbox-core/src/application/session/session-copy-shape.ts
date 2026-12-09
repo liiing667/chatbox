@@ -143,7 +143,7 @@ export async function prepareSessionCopyShape(
     summary,
     control: { generatingAssistantCount: (sourceThread.control?.generatingAssistantCount ?? 0) - removedGenerating },
   }
-  const transform = (row: MessageRow): MessageRow | null => {
+  const transformMetadata = (row: MessageRowMetadata): MessageRowMetadata | null => {
     if (row.threadId !== sourceThread.threadId) return row
     if (excluded.has(row.messageId)) return null
     let parent = row.parentMessageId
@@ -165,5 +165,9 @@ export async function prepareSessionCopyShape(
       ...(row.fork && excluded.has(row.fork.pivotId) ? { fork: undefined } : {}),
     }
   }
-  return { thread, marker, transform }
+  const transform = (row: MessageRow): MessageRow | null => {
+    const metadata = transformMetadata(row)
+    return metadata ? { ...row, ...metadata } : null
+  }
+  return { thread, marker, transform, transformMetadata, excludedMessageIds: [...excluded] }
 }

@@ -1,6 +1,6 @@
 import { resolveSessionMode } from '@chatbox/core/session/mode-policy'
 import NiceModal from '@ebay/nice-modal-react'
-import { ActionIcon, Badge, Button, Flex, Loader, Text } from '@mantine/core'
+import { ActionIcon, Badge, Button, Checkbox, Flex, Loader, Text } from '@mantine/core'
 import { TestId } from '@shared/automation/testids'
 import type { SessionHeader, SessionThreadBrief } from '@shared/types'
 import { IconDots, IconEdit, IconFileExport, IconSwitch, IconTrash } from '@tabler/icons-react'
@@ -13,7 +13,13 @@ import { currentSessionIdAtom } from '@/stores/atoms'
 import { uiStore } from '@/stores/uiStore'
 import { rendererApplication } from '@/app/renderer-application'
 import { useSessionAgentMode } from '@/stores/session/agent-mode'
-import { removeThread, switchThread as switchThreadAction } from '@/stores/session/threads'
+import {
+  moveThreadsToConversations,
+  removeThread,
+  switchThread as switchThreadAction,
+  undoMoveThreadsToConversations,
+} from '@/stores/session/threads'
+import * as toastActions from '@/stores/toastActions'
 import ActionMenu from '../ActionMenu'
 import { ScalableIcon } from '../common/ScalableIcon'
 
@@ -36,6 +42,8 @@ export default function ThreadHistoryList({
   const sessionMode = resolveSessionMode(agentModeEntry.value)
 
   const query = rendererApplication.sessionHooks.useSessionThreads(session.id)
+  const [selecting, setSelecting] = useState(false)
+  const [selectedThreadIds, setSelectedThreadIds] = useState<Set<string>>(new Set())
   const threadList = useMemo(
     () =>
       query.threads.map((thread) => ({
@@ -71,6 +79,36 @@ export default function ThreadHistoryList({
     [session.id, onNavigate]
   )
 
+  const toggleSelected = useCallback((threadId: string) => {
+    setSelectedThreadIds((current) => {
+      const next = new Set(current)
+      if (next.has(threadId)) next.delete(threadId)
+      else next.add(threadId)
+      return next
+    })
+  }, [])
+
+  const handleMoveSelected = useCallback(async () => {
+    const ids = [...selectedThreadIds]
+    if (!ids.length) return
+    try {
+      const targets = await moveThreadsToConversations(session.id, ids)
+      if (!targets?.length) return
+      onNavigate?.()
+      setSelecting(false)
+      setSelectedThreadIds(new Set())
+      toastActions.add(t('Threads moved to conversations'), 8000, {
+        label: t('Undo'),
+        onClick: () => {
+          void undoMoveThreadsToConversations(session.id, targets)
+        },
+      })
+    } catch (error) {
+      console.error('Failed to move threads:', error)
+      toastActions.add(t('Failed to move threads'))
+    }
+  }, [onNavigate, selectedThreadIds, session.id, t])
+
   if (query.isLoading) return <Loader size="xs" />
   if (query.isError) return <Button onClick={() => void query.refetch()}>{t('Try Again')}</Button>
   if (threadList.length === 0) {
@@ -83,6 +121,43 @@ export default function ThreadHistoryList({
 
   return (
     <div className="flex flex-col gap-0.5" data-testid={TestId.session.threadHistoryList}>
+      <Flex gap="xs" justify="space-between" align="center" className="px-2">
+        {selecting ? (
+          <>
+            <Text fz={12}>
+              {t('{{count}} selected', { count: selectedThreadIds.size })}
+            </Text>
+            <Flex gap="xs">
+              <Button size="compact-xs" variant="subtle" onClick={() => {
+                setSelecting(false)
+                setSelectedThreadIds(new Set())
+              }}>
+                {t('Cancel')}
+              </Button>
+              <Button
+                data-testid="session-thread-move-selected"
+                size="compact-xs"
+                disabled={selectedThreadIds.size === 0}
+                onClick={() => void handleMoveSelected()}
+              >
+                {t('Move Selected')}
+              </Button>
+            </Flex>
+          </>
+        ) : (
+          <>
+            <span />
+            <Button
+              data-testid="session-thread-organize"
+              size="compact-xs"
+              variant="subtle"
+              onClick={() => setSelecting(true)}
+            >
+              {t('Organize Threads')}
+            </Button>
+          </>
+        )}
+      </Flex>
       {threadList.map((thread) => (
         <ThreadItem
           key={thread.id}
@@ -93,6 +168,9 @@ export default function ThreadHistoryList({
           allowStructureActions={sessionMode === 'chat'}
           sessionId={session.id}
           inlineMenu={inlineMenus}
+          selecting={selecting}
+          selected={selectedThreadIds.has(thread.id)}
+          onToggleSelected={toggleSelected}
         />
       ))}
       {query.hasNextPage && (
@@ -115,9 +193,23 @@ function ThreadItem(props: {
   allowStructureActions: boolean
   sessionId: string
   inlineMenu?: boolean
+  selecting?: boolean
+  selected?: boolean
+  onToggleSelected?(threadId: string): void
 }) {
   const { t } = useTranslation()
-  const { thread, goto, switchThread, exportThread, allowStructureActions, sessionId, inlineMenu } = props
+  const {
+    thread,
+    goto,
+    switchThread,
+    exportThread,
+    allowStructureActions,
+    sessionId,
+    inlineMenu,
+    selecting,
+    selected,
+    onToggleSelected,
+  } = props
   const threadName = thread.name || t('New Thread')
   const currentSessionId = useAtomValue(currentSessionIdAtom)
   const isSmallScreen = useIsSmallScreen()
@@ -137,6 +229,10 @@ function ThreadItem(props: {
       gap="sm"
       align="center"
       onClick={() => {
+        if (selecting) {
+          onToggleSelected?.(thread.id)
+          return
+        }
         goto(thread.id)
       }}
       className={clsx(
@@ -147,6 +243,16 @@ function ThreadItem(props: {
       <Badge color="chatbox-tertiary" size="xs">
         {thread.messageCount}
       </Badge>
+      {selecting && (
+        <Checkbox
+          data-testid="session-thread-select"
+          size="xs"
+          checked={selected}
+          onClick={(event) => event.stopPropagation()}
+          onChange={() => onToggleSelected?.(thread.id)}
+          aria-label={threadName}
+        />
+      )}
       {/* <Text size="xs" c="chatbox-tertiary">
         {thread.messageCount}
       </Text> */}

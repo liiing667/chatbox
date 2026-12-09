@@ -63,9 +63,11 @@ vi.mock('@/stores/session/agent-mode', () => ({
 }))
 
 vi.mock('@/stores/session/threads', () => ({
+  moveThreadsToConversations: vi.fn(),
   removeCurrentThread: vi.fn(),
   removeThread: vi.fn(),
   switchThread: vi.fn(),
+  undoMoveThreadsToConversations: vi.fn(),
 }))
 
 vi.mock('../ActionMenu', () => ({

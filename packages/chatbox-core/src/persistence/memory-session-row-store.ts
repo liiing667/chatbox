@@ -20,7 +20,14 @@ import {
   type SessionThreadPage,
   type SessionThreadPageRequest,
 } from '../ports/session-row-store'
-import type { SessionRowIterationRequest, SessionRowWriter, SessionStoredRow } from '../ports/session-row-transfer'
+import type {
+  SessionRowIterationRequest,
+  SessionRowMetadataItem,
+  SessionRowMetadataIterationRequest,
+  SessionRowsNativeCopyRequest,
+  SessionRowWriter,
+  SessionStoredRow,
+} from '../ports/session-row-transfer'
 import type { SessionTextTokenRead, SessionTextTokenResult, SessionTextTokenSource } from '../ports/session-text-tokens'
 import {
   SESSION_TOKEN_PAGE_MESSAGES,
@@ -556,6 +563,89 @@ export class InMemorySessionRowStore implements SessionRowStorePort {
       yield { kind: 'message', message: clone(row) }
     }
     check()
+  }
+
+  async *iterateRowMetadata(
+    request: SessionRowMetadataIterationRequest
+  ): AsyncGenerator<SessionRowMetadataItem> {
+    const state = this.sessions.get(request.sessionId)
+    if (!state) throw new Error('Session is missing')
+    const revision = request.expectedRevision ?? state.revision
+    const check = () => {
+      throwIfAborted(request.signal)
+      const actual = this.revisions.get(request.sessionId) ?? null
+      if (actual !== revision) throw new SessionRowConflictError(request.sessionId, revision, actual)
+    }
+    check()
+    for (const thread of [...state.threads.values()].sort(
+      (a, b) => transcriptOrder(a.threadOrder) - transcriptOrder(b.threadOrder)
+    )) {
+      if (request.threadId && thread.threadId !== request.threadId) continue
+      check()
+      yield { kind: 'thread', thread: clone(thread) }
+    }
+    for (const row of state.messages.values()) {
+      if (request.threadId && row.threadId !== request.threadId) continue
+      check()
+      const { message: _body, ...metadata } = row
+      yield { kind: 'message', message: clone(metadata) }
+    }
+    check()
+  }
+
+  async copyRowsNative(request: SessionRowsNativeCopyRequest): Promise<void> {
+    const source = this.sessions.get(request.sourceSessionId)
+    if (!source) throw new Error(`Session ${request.sourceSessionId} was not found`)
+    const sourceRevision = this.revisions.get(request.sourceSessionId) ?? null
+    if (sourceRevision !== request.sourceExpectedRevision)
+      throw new SessionRowConflictError(request.sourceSessionId, request.sourceExpectedRevision, sourceRevision)
+    const targetId = request.targetCommit.record.id
+    const targetRevision = this.revisions.get(targetId) ?? null
+    if (targetRevision !== request.targetExpectedRevision)
+      throw new SessionRowConflictError(targetId, request.targetExpectedRevision, targetRevision)
+    const excluded = new Set(request.excludedMessageIds ?? [])
+    const messages = new Map<string, MessageRow>()
+    const indexedSources = new Set<string>()
+    for (const entry of request.messages) {
+      if (entry.sourceMessageId) indexedSources.add(entry.sourceMessageId)
+      const body =
+        entry.message ??
+        (entry.sourceMessageId ? source.messages.get(entry.sourceMessageId)?.message : undefined)
+      if (!body) throw new Error(`Copy source message ${entry.sourceMessageId} is missing`)
+      const row: MessageRow = {
+        ...entry.row,
+        message: clone({ ...body, id: entry.row.messageId }),
+        facts: deriveMessageFacts({ ...body, id: entry.row.messageId }),
+      }
+      if (row.sessionId !== targetId || row.messageId !== row.message.id || messages.has(row.messageId))
+        throw new Error('Invalid native copy message')
+      if (excluded.has(entry.sourceMessageId)) continue
+      messages.set(row.messageId, row)
+    }
+    for (const message of source.messages.values()) {
+      if (request.sourceThreadId && message.threadId !== request.sourceThreadId) continue
+      if (excluded.has(message.messageId)) continue
+      if (!indexedSources.has(message.messageId))
+        throw new Error('Native copy message index is incomplete')
+    }
+    const threads = request.threads.map((thread) => clone(thread))
+    if (threads.some((thread) => thread.sessionId !== targetId))
+      throw new Error('Native copy thread belongs to another session')
+    const finalSourceRevision = this.revisions.get(request.sourceSessionId) ?? null
+    if (finalSourceRevision !== request.sourceExpectedRevision)
+      throw new SessionRowConflictError(
+        request.sourceSessionId,
+        request.sourceExpectedRevision,
+        finalSourceRevision
+      )
+    await this.writeRows(
+      {
+        record: clone(request.targetCommit.record),
+        revision: request.targetCommit.revision,
+        rows: { sessionId: targetId, threads, messages: [...messages.values()] },
+      },
+      request.targetExpectedRevision
+    )
   }
 
   async stageRows(commit: SessionRowCommit, expectedRevision: number | null): Promise<SessionRowWriter> {

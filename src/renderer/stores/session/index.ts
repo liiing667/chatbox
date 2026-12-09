@@ -104,11 +104,13 @@ export {
   editThread,
   moveCurrentThreadToConversations,
   moveThreadToConversations,
+  moveThreadsToConversations,
   refreshContextAndCreateNewThread,
   removeCurrentThread,
   removeThread,
   startNewThread,
   switchThread,
+  undoMoveThreadsToConversations,
 } from './threads'
 export { buildToolsForSession } from './tools-builder'
 // Types and state

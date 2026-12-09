@@ -69,6 +69,8 @@ export interface SessionCopyRequest {
   scope: { type: 'session' } | { type: 'thread'; threadId: string }
   /** Replace source markers on the copied active path and append this new marker identity. */
   appendForkMarkerId?: string
+  /** Prefer the storage-native duplicate path when the driver implements it. */
+  preferNativeCopy?: boolean
 }
 export interface SessionThreadCopyRequest extends Omit<SessionCopyRequest, 'scope' | 'appendForkMarkerId'> {
   threadId: string
@@ -150,6 +152,13 @@ export interface SessionRowRepositoryPort
   readSessionForkOptionsPage(request: SessionForkOptionsRequest): Promise<SessionForkOptionsPage | null>
   copySessionRows(request: SessionCopyRequest): Promise<SessionCommandDelta>
   copySessionThreadRows(request: SessionThreadCopyRequest): Promise<SessionCommandDelta>
+  /** Restores a moved thread into its original session without clobbering later edits. */
+  restoreThreadFromSession?(request: {
+    fromSessionId: string
+    toSessionId: string
+    threadId: string
+    expectedRevision?: number
+  }): Promise<{ sessionId: string; threadId: string; revision: number }>
   createSessionRows(header: SessionHeader, messages: readonly Message[]): Promise<SessionCommandDelta>
   executeSessionCommand(
     sessionId: string,

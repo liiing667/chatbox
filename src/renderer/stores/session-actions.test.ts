@@ -1,4 +1,5 @@
 import { resetSessionGenerationLocksForTests } from '@chatbox/core/generation'
+import { movedThreadTargetId } from '@chatbox/core/application/session'
 import type { InMemorySessionRepository } from '@chatbox/core/testing'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { rendererApplication } from '@/app/renderer-application'
@@ -696,7 +697,8 @@ describe('row session actions', () => {
     }
     await seed(session)
     await sessionActions.moveThreadToConversations(session.id, thread.id)
-    const newSession = inspect('copied-session')
+    const targetId = movedThreadTargetId(session.id, thread.id)
+    const newSession = inspect(targetId)
     const updatedSource = inspect(session.id)
     expect(newSession.name).toBe(thread.name)
     expect(newSession.threads).toBeUndefined()
@@ -718,9 +720,9 @@ describe('row session actions', () => {
     expect(updatedSource.threads).toBeUndefined()
     expect(updatedSource.settings).toEqual(session.settings)
     expect(updatedSource.messageForksHash?.[currentPivot.id]).toBeDefined()
-    expect(routerNavigateMock).toHaveBeenCalledWith({ to: '/session/copied-session' })
+    expect(routerNavigateMock).toHaveBeenCalledWith({ to: `/session/${targetId}` })
   })
-  test('retains the published copy and concurrent source edits when removal loses its revision fence', async () => {
+  test('rolls the published copy back and retains concurrent source edits when removal loses its revision fence', async () => {
     const moved: SessionThread = { id: 'moved', name: 'Moved', createdAt: 1, messages: [makeMessage('old')] }
     const concurrent: SessionThread = {
       id: 'concurrent',
@@ -738,7 +740,7 @@ describe('row session actions', () => {
     })
     await expect(sessionActions.moveThreadToConversations(original.id, moved.id)).rejects.toThrow()
     expect(inspect(original.id).threads).toEqual([moved, concurrent])
-    expect(inspect('copied-session').messages).toHaveLength(1)
+    expect(inspect(movedThreadTargetId(original.id, moved.id))).toBeNull()
     expect(routerNavigateMock).not.toHaveBeenCalled()
   })
   test('moveCurrentThreadToConversations preserves current thread forks', async () => {
@@ -774,7 +776,8 @@ describe('row session actions', () => {
 
     await seed(session)
     await sessionActions.moveCurrentThreadToConversations(session.id)
-    const newSession = inspect('copied-session')
+    const targetId = movedThreadTargetId(session.id, session.id)
+    const newSession = inspect(targetId)
     expect(newSession.name).toBe('Current Topic')
     expect(newSession.threads).toBeUndefined()
     const copiedFork = newSession.messageForksHash?.[newSession.messages[0].id]
@@ -782,7 +785,7 @@ describe('row session actions', () => {
     const restored = inspect(session.id)
     expect(restored.messages).toEqual([historyPivot, historyReply])
     expect(restored.threadName).toBe('History')
-    expect(routerNavigateMock).toHaveBeenCalledWith({ to: '/session/copied-session' })
+    expect(routerNavigateMock).toHaveBeenCalledWith({ to: `/session/${targetId}` })
   })
   test('copyAndSwitchSession preserves current and historical thread forks', async () => {
     const rootPivot = makeMessage('root-pivot', 'user')

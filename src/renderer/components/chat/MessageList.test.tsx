@@ -140,6 +140,7 @@ vi.mock('@/stores/session/threads', () => ({
   removeThread: vi.fn(),
   switchThread: vi.fn(),
   moveThreadToConversations: vi.fn(),
+  undoMoveThreadsToConversations: vi.fn(),
 }))
 vi.mock('@/utils/session-lock-copy', () => ({ notifySessionLockBlocked: vi.fn() }))
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }))

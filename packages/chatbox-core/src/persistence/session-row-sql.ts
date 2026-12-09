@@ -20,7 +20,13 @@ import {
   type SessionThreadPage,
   type SessionThreadPageRequest,
 } from '../ports/session-row-store'
-import type { SessionRowIterationRequest, SessionStoredRow } from '../ports/session-row-transfer'
+import type {
+  SessionRowIterationRequest,
+  SessionRowMetadataItem,
+  SessionRowMetadataIterationRequest,
+  SessionRowsNativeCopyRequest,
+  SessionStoredRow,
+} from '../ports/session-row-transfer'
 import type { SessionTextTokenRead, SessionTextTokenResult, SessionTextTokenSource } from '../ports/session-text-tokens'
 import {
   type SessionTokenCacheRequest,
@@ -892,6 +898,145 @@ export class SqlSessionRowStore implements SessionRowStorePort {
     }
   }
 
+  async *iterateRowMetadata(
+    request: SessionRowMetadataIterationRequest
+  ): AsyncGenerator<SessionRowMetadataItem> {
+    await this.initialize()
+    const revision = await this.readRevision(request.sessionId)
+    if (request.expectedRevision !== undefined && revision !== request.expectedRevision)
+      throw new SessionRowConflictError(request.sessionId, request.expectedRevision, revision)
+    if (revision === null) return
+    const threadQuery = `SELECT session_id, thread_id, threadOrder, name, created_at, root_message_id,
+      active_leaf_message_id, compaction_points_json, session_prompt_context_snapshot_json, projection_json
+      FROM session_threads WHERE session_id = ?${request.threadId ? ' AND thread_id = ?' : ''}
+      ORDER BY threadOrder, thread_id`
+    const records = await this.database.query<ThreadRecord>(
+      threadQuery,
+      request.threadId ? [request.sessionId, request.threadId] : [request.sessionId]
+    )
+    for (const record of records) {
+      throwIfAborted(request.signal)
+      yield { kind: 'thread', thread: toThreadRow(record) }
+    }
+    let after: { threadId: string; siblingOrder: number; messageId: string } | undefined
+    while (true) {
+      throwIfAborted(request.signal)
+      const params: SessionRowSqlBindValue[] = [request.sessionId]
+      let scope = ''
+      if (request.threadId) {
+        scope = ' AND thread_id = ?'
+        params.push(request.threadId)
+      }
+      let cursor = ''
+      if (after) {
+        cursor = ' AND (thread_id, siblingOrder, message_id) > (?, ?, ?)'
+        params.push(after.threadId, after.siblingOrder, after.messageId)
+      }
+      const rows = await this.database.query<MessageRecord>(
+        `SELECT session_id, message_id, thread_id, parent_message_id, active_child_id, siblingOrder, kind, status,
+          created_at, updated_at, branch_id, row_metadata_json
+         FROM session_messages WHERE session_id = ?${scope}${cursor}
+         ORDER BY thread_id, siblingOrder, message_id LIMIT 256`,
+        params
+      )
+      for (const record of rows) {
+        throwIfAborted(request.signal)
+        yield { kind: 'message', message: toMessageMetadata(record) }
+      }
+      if (rows.length < 256) break
+      const last = rows.at(-1)!
+      after = {
+        threadId: last.thread_id,
+        siblingOrder: Number(last.siblingOrder),
+        messageId: last.message_id,
+      }
+    }
+  }
+
+  async copyRowsNative(request: SessionRowsNativeCopyRequest): Promise<void> {
+    await this.initialize()
+    const sourceRevision = await this.readRevision(request.sourceSessionId)
+    if (sourceRevision !== request.sourceExpectedRevision)
+      throw new SessionRowConflictError(
+        request.sourceSessionId,
+        request.sourceExpectedRevision,
+        sourceRevision
+      )
+    const targetId = request.targetCommit.record.id
+    const targetRevision = await this.readRevision(targetId)
+    if (targetRevision !== request.targetExpectedRevision)
+      throw new SessionRowConflictError(targetId, request.targetExpectedRevision, targetRevision)
+    const mutationId = this.createRowId?.() ?? `${targetId}:copy:${Date.now()}`
+    const statements: SessionRowSqlStatement[] = []
+    const sourceGuard: SessionRowSqlStatement = {
+      sql: 'INSERT INTO session_row_revision_guard (value) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM session_row_heads WHERE session_id = ? AND revision = ?)',
+      params: [request.sourceSessionId, request.sourceExpectedRevision],
+    }
+    statements.push(sourceGuard)
+    if (request.targetExpectedRevision === null) {
+      statements.push({
+        sql: 'INSERT INTO session_row_revision_guard (value) SELECT 1 WHERE EXISTS (SELECT 1 FROM session_row_heads WHERE session_id = ?)',
+        params: [targetId],
+      })
+    } else {
+      statements.push({
+        sql: 'INSERT INTO session_row_revision_guard (value) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM session_row_heads WHERE session_id = ? AND revision = ?)',
+        params: [targetId, request.targetExpectedRevision],
+      })
+    }
+    statements.push(
+      { sql: 'DELETE FROM session_threads WHERE session_id = ?', params: [targetId] },
+      { sql: 'DELETE FROM session_messages WHERE session_id = ?', params: [targetId] }
+    )
+    for (const thread of request.threads)
+      statements.push(threadStatement(thread, request.targetCommit))
+    const excluded = new Set(request.excludedMessageIds ?? [])
+    for (const entry of request.messages) {
+      if (entry.sourceMessageId && excluded.has(entry.sourceMessageId)) continue
+      if (entry.message) {
+        for (const statement of messageStatements({ ...entry.row, message: entry.message }))
+          statements.push(statement)
+        continue
+      }
+      const row = entry.row
+      statements.push({
+        sql: `INSERT INTO session_messages (${MESSAGE_COLUMNS}, message_json)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            length(CAST(json_set(message_json, '$.id', ?) AS BLOB)),
+            ?, json_set(message_json, '$.id', ?)
+          FROM session_messages WHERE session_id = ? AND message_id = ?`,
+        params: [
+          row.sessionId,
+          row.messageId,
+          row.threadId,
+          row.parentMessageId,
+          row.activeChildId,
+          row.siblingOrder,
+          row.kind,
+          row.status,
+          row.createdAt,
+          row.updatedAt,
+          row.branchId,
+          `${targetId}:${row.messageId}:${mutationId}`,
+          row.messageId,
+          rowExtra(row),
+          row.messageId,
+          request.sourceSessionId,
+          entry.sourceMessageId,
+        ],
+      })
+    }
+    statements.push(
+      {
+        sql: 'INSERT OR REPLACE INTO session_row_heads (session_id, revision, mutation_id) VALUES (?, ?, ?)',
+        params: [targetId, request.targetCommit.revision, mutationId],
+      },
+      textTokenCleanupStatement(targetId)
+    )
+    await this.database.executeBatch(statements)
+    this.linksCache.invalidate(targetId)
+  }
+
   async stageImportRows(record: SessionRecordV2, jobId: string) {
     const captured = structuredClone(record)
     await this.initialize()
@@ -1471,13 +1616,11 @@ export class SqlSessionRowStore implements SessionRowStorePort {
     if (typeof serialized !== 'string' || textEncoder.encode(serialized).byteLength !== expectedLength)
       throw new Error('Message payload length does not match its metadata')
     const message: unknown = JSON.parse(serialized)
-    if (
-      !message ||
-      typeof message !== 'object' ||
-      Array.isArray(message) ||
-      (message as Message).id !== record.message_id
-    )
+    if (!message || typeof message !== 'object' || Array.isArray(message))
       throw new Error('Message payload identity does not match its row')
+    // Storage-native copies rewrite the row identity without materializing or
+    // re-serializing the payload. The row is authoritative for identity.
+    if ((message as Message).id !== record.message_id) (message as Message).id = record.message_id
     return message as Message
   }
 

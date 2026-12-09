@@ -45,7 +45,13 @@ import type { SessionTokenPageRequest, SessionTokenPlanRequest } from '../../por
 import type { SessionThreadRequest, SessionTranscriptRequest } from '../../ports/session-transcript-source'
 import { iterateRowResourceReferences } from '../../resources/row-resources'
 import { addSummaryRow, deriveMessageFacts, emptyThreadSummary } from '../../session/message-facts'
-import type { MessageRow, SessionRecordV2, SessionRowRecord, ThreadRow } from '../../session/session-tree/types'
+import type {
+  MessageRow,
+  MessageRowMetadata,
+  SessionRecordV2,
+  SessionRowRecord,
+  ThreadRow,
+} from '../../session/session-tree/types'
 import { type Message, type SessionHeader, SessionHeaderSchema } from '../../types/session'
 import { throwIfAborted } from '../../utils/abort'
 import { applySessionMessageDerivedPatch, type SessionMessageDerivedPatch } from './message-derived-data'
@@ -75,7 +81,13 @@ import {
   type StructurePlan,
 } from './session-structure-plan'
 import { currentThreadIdentity, planThreadStructure } from './session-thread-command'
-import { copyThreadMetadata, stageSessionCopy } from './session-thread-copy'
+import {
+  copiedMessageId,
+  copyMessageRowMetadata,
+  copyThreadMetadata,
+  stageSessionCopy,
+} from './session-thread-copy'
+import { snapshotInterruptedMessage } from './streaming-message-snapshot'
 
 export interface RowBackedSessionRepositoryOptions {
   records: SessionRecordStorePort
@@ -588,13 +600,27 @@ export class RowBackedSessionRepository implements SessionRowRepositoryPort {
       : sourceRecord.settings || state.thread.sessionPromptContextSnapshot
         ? { ...sourceRecord.settings, sessionPromptContextSnapshot: state.thread.sessionPromptContextSnapshot }
         : undefined
-    const record: SessionRowRecord = {
+    const sourceForkCreatedAt = (sourceRecord as SessionRecordV2).forkCreatedAt
+    const record = {
       ...sourceRecord,
       id: request.targetSessionId,
       activeThreadId: request.targetSessionId,
       name: request.scope.type === 'thread' ? state.thread.name || sourceRecord.name : sourceRecord.name,
       settings,
-    }
+      presentation: undefined,
+      topologyFingerprint: undefined,
+      contextReadProjection: undefined,
+      ...(sourceForkCreatedAt
+        ? {
+            forkCreatedAt: Object.fromEntries(
+              Object.entries(sourceForkCreatedAt).map(([messageId, createdAt]) => [
+                copiedMessageId(request.targetSessionId, messageId),
+                createdAt,
+              ])
+            ),
+          }
+        : {}),
+    } as SessionRowRecord
     const mapThreadId = (id: string) =>
       id === sourceThreadId ? record.id : uuidv5(`${record.id}\u0000thread\u0000${id}`, uuidv5.URL)
     const mapThread = (row: ThreadRow): ThreadRow => {
@@ -617,19 +643,117 @@ export class RowBackedSessionRepository implements SessionRowRepositoryPort {
       if ((await this.rows.readCommit(record.id)) || (await this.records.getRecord(record.id)))
         throw new Error('Session identity already exists')
       const revision = incrementRevision(expectedTargetRevision ?? 0)
-      await stageSessionCopy({
-        store: this.rows,
-        sourceSessionId: request.sessionId,
-        sourceRevision: request.expectedRevision,
-        sourceThreadId: request.scope.type === 'thread' ? sourceThreadId : undefined,
-        record,
-        expectedTargetRevision,
-        mapThread,
-        mapThreadId,
-        transformActiveMessage: shape?.transform,
-        appendMessages: shape ? [shape.marker] : undefined,
-        verifySource,
-      })
+      const iterateMetadata = this.rows.iterateRowMetadata?.bind(this.rows)
+      const copyRowsNative = this.rows.copyRowsNative?.bind(this.rows)
+      if (request.preferNativeCopy && iterateMetadata && copyRowsNative) {
+        const sourceThreadScope = request.scope.type === 'thread' ? sourceThreadId : undefined
+        const threads: ThreadRow[] = []
+        const messages: Array<{ sourceMessageId: string; row: MessageRowMetadata; message?: Message }> = []
+        const bodyIds = new Set<string>()
+        const interruptedByThread = new Map<string, number>()
+        const pausedByThread = new Map<string, number>()
+        for await (const item of iterateMetadata({
+          sessionId: request.sessionId,
+          threadId: sourceThreadScope,
+          expectedRevision: request.expectedRevision,
+        })) {
+          if (item.kind === 'thread') {
+            threads.push(mapThread(item.thread))
+            continue
+          }
+          const shaped = shape ? shape.transformMetadata(item.message) : item.message
+          if (!shaped) continue
+          const target = copyMessageRowMetadata(shaped, record.id, mapThreadId(shaped.threadId))
+          const incomplete =
+            target.status === 'generating' ||
+            target.facts?.hasIncompleteToolCall === true ||
+            target.facts?.paused === true
+          if (incomplete) {
+            bodyIds.add(shaped.messageId)
+            if (target.status === 'generating')
+              interruptedByThread.set(target.threadId, (interruptedByThread.get(target.threadId) ?? 0) + 1)
+            if (target.facts?.paused) pausedByThread.set(target.threadId, (pausedByThread.get(target.threadId) ?? 0) + 1)
+          }
+          messages.push({ sourceMessageId: shaped.messageId, row: target })
+        }
+        if (shape) {
+          const markerMetadata = copyMessageRowMetadata(
+            shape.marker,
+            record.id,
+            mapThreadId(shape.marker.threadId)
+          )
+          messages.push({
+            sourceMessageId: '',
+            row: markerMetadata,
+            message: { ...shape.marker.message, id: markerMetadata.messageId },
+          })
+        }
+        // Only messages that were actually in flight cross the JS boundary; a
+        // static history is duplicated entirely inside the storage engine.
+        const bodies = bodyIds.size
+          ? await this.readSessionMessages({
+              sessionId: request.sessionId,
+              messageIds: [...bodyIds],
+              expectedRevision: request.expectedRevision,
+            })
+          : null
+        const bodyById = new Map((bodies?.messages ?? []).map((row) => [row.messageId, row.message]))
+        for (const entry of messages) {
+          if (!bodyIds.has(entry.sourceMessageId)) continue
+          const body = bodyById.get(entry.sourceMessageId)
+          if (!body) throw new Error(`Copy source message ${entry.sourceMessageId} is missing`)
+          entry.message = snapshotInterruptedMessage({ ...body, id: entry.row.messageId })
+          entry.row = {
+            ...entry.row,
+            status: 'settled',
+            facts: deriveMessageFacts(entry.message),
+          }
+        }
+        for (const thread of threads) {
+          const summary = thread.summary
+          const interrupted = interruptedByThread.get(thread.threadId) ?? 0
+          const paused = pausedByThread.get(thread.threadId) ?? 0
+          if (summary && (interrupted || paused))
+            thread.summary = {
+              ...summary,
+              generatingMessageCount: Math.max(0, summary.generatingMessageCount - interrupted),
+              pausedMessageCount: Math.max(0, summary.pausedMessageCount - paused),
+            }
+          if (thread.control && (interrupted || paused))
+            thread.control = {
+              ...thread.control,
+              generatingAssistantCount: Math.max(
+                0,
+                thread.control.generatingAssistantCount - interrupted
+              ),
+            }
+        }
+        await copyRowsNative({
+          sourceSessionId: request.sessionId,
+          sourceThreadId: sourceThreadScope,
+          sourceExpectedRevision: request.expectedRevision,
+          targetCommit: { record, revision },
+          targetExpectedRevision,
+          threads,
+          messages,
+          excludedMessageIds: shape?.excludedMessageIds,
+        })
+      } else {
+        await stageSessionCopy({
+          store: this.rows,
+          sourceSessionId: request.sessionId,
+          sourceRevision: request.expectedRevision,
+          sourceThreadId: request.scope.type === 'thread' ? sourceThreadId : undefined,
+          record,
+          expectedTargetRevision,
+          mapThread,
+          mapThreadId,
+          transformActiveMessage: shape?.transform,
+          appendMessages: shape ? [shape.marker] : undefined,
+          snapshotStreaming: true,
+          verifySource,
+        })
+      }
       return {
         record,
         revision,
@@ -640,6 +764,77 @@ export class RowBackedSessionRepository implements SessionRowRepositoryPort {
         appendedMessageIds: [],
       }
     })
+  }
+
+  /**
+   * Moves one thread back from a published move target into the original
+   * session as an archived thread. Both sides are read at undo time, so edits
+   * confirmed after the move (on either side) are transported instead of being
+   * overwritten by a stale snapshot. The destination write is revision-fenced.
+   */
+  async restoreThreadFromSession(request: {
+    fromSessionId: string
+    toSessionId: string
+    threadId: string
+    expectedRevision?: number
+  }): Promise<{ sessionId: string; threadId: string; revision: number }> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const source = await this.rows.readSnapshot(request.fromSessionId)
+      if (!source) throw new SessionNotFoundError(request.fromSessionId)
+      const sourceThread = source.rows.threads.find((thread) => thread.threadId === request.threadId)
+      if (!sourceThread) throw new Error('Moved thread is missing')
+      // Root identity distinguishes a re-moved thread from its previous
+      // restoration, so undo never reuses an older restored copy.
+      const restoredThreadId = uuidv5(
+        `${request.fromSessionId}\u0000undo-thread\u0000${request.threadId}\u0000${sourceThread.rootMessageId ?? ''}`,
+        uuidv5.URL
+      )
+      const destination = await this.rows.readSnapshot(request.toSessionId)
+      if (!destination) throw new SessionNotFoundError(request.toSessionId)
+      const existing = destination.rows.threads.find((thread) => thread.threadId === restoredThreadId)
+      if (existing) return { sessionId: request.toSessionId, threadId: restoredThreadId, revision: destination.revision }
+      if (
+        request.expectedRevision !== undefined &&
+        request.expectedRevision !== destination.revision &&
+        attempt === 0
+      )
+        throw new SessionWriteConflictError(request.toSessionId, request.expectedRevision, destination.revision)
+      const nextOrder =
+        Math.max(-1, ...destination.rows.threads.map((thread) => thread.threadOrder)) + 1
+      const thread = copyThreadMetadata(sourceThread, request.toSessionId, restoredThreadId, nextOrder)
+      const messages = source.rows.messages
+        .filter((row) => row.threadId === sourceThread.threadId)
+        .map((row) => {
+          const metadata = copyMessageRowMetadata(row, request.toSessionId, restoredThreadId)
+          return {
+            ...metadata,
+            message: { ...row.message, id: metadata.messageId },
+            facts: deriveMessageFacts({ ...row.message, id: metadata.messageId }),
+          }
+        })
+      const next = {
+        record: {
+          ...destination.record,
+          presentation: undefined,
+          topologyFingerprint: undefined,
+          contextReadProjection: undefined,
+        },
+        revision: destination.revision + 1,
+        rows: {
+          sessionId: request.toSessionId,
+          threads: [...destination.rows.threads, thread],
+          messages: [...destination.rows.messages, ...messages],
+        },
+      }
+      try {
+        await this.rows.writeRows(next, destination.revision)
+        return { sessionId: request.toSessionId, threadId: restoredThreadId, revision: next.revision }
+      } catch (error) {
+        if (error instanceof SessionRowConflictError) continue
+        throw error
+      }
+    }
+    throw new SessionWriteConflictError(request.toSessionId, request.expectedRevision ?? null, null)
   }
 
   async createSessionRows(header: SessionHeader, messages: readonly Message[]): Promise<SessionCommandDelta> {
@@ -721,6 +916,7 @@ export class RowBackedSessionRepository implements SessionRowRepositoryPort {
           operation.action === 'thread-create' ||
           operation.action === 'thread-switch' ||
           operation.action === 'thread-delete' ||
+          operation.action === 'thread-delete-many' ||
           operation.action === 'thread-rename'
         )
           plan = await planThreadStructure(reader, operation)
@@ -742,7 +938,8 @@ export class RowBackedSessionRepository implements SessionRowRepositoryPort {
           'result' in plan &&
           (operation.action === 'thread-switch' ||
             operation.action === 'thread-create' ||
-            operation.action === 'thread-delete')
+            operation.action === 'thread-delete' ||
+            operation.action === 'thread-delete-many')
         ) {
           const cancelled = new Set(plan.result.cancelMessageIds)
           for (const scope of plan.result.affectedScopes ?? []) {

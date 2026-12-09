@@ -60,6 +60,7 @@ export class InMemorySessionRepository implements SessionRepositoryPort {
   readonly patchSessionMessageDerivedData = this.data.patchSessionMessageDerivedData.bind(this.data)
   readonly copySessionRows = this.data.copySessionRows.bind(this.data)
   readonly copySessionThreadRows = this.data.copySessionThreadRows.bind(this.data)
+  readonly restoreThreadFromSession = this.data.restoreThreadFromSession.bind(this.data)
   readonly createSessionRows = this.data.createSessionRows.bind(this.data)
   readonly executeSessionCommand = this.data.executeSessionCommand.bind(this.data)
   readonly deleteSession = this.data.deleteSession.bind(this.data)

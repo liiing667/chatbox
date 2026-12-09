@@ -18,6 +18,8 @@ import type {
   SessionMessagesSnapshot,
   SessionRowCommit,
   SessionRowIterationRequest,
+  SessionRowMetadataIterationRequest,
+  SessionRowsNativeCopyRequest,
   SessionRowSnapshot,
   SessionRowStorePort,
   SessionRowsDiff,
@@ -521,6 +523,14 @@ export class SQLiteSessionRowStore implements SessionRowStorePort {
 
   iterateRows(request: SessionRowIterationRequest) {
     return this.store.iterateRows(request)
+  }
+
+  iterateRowMetadata(request: SessionRowMetadataIterationRequest) {
+    return this.store.iterateRowMetadata(request)
+  }
+
+  copyRowsNative(request: SessionRowsNativeCopyRequest) {
+    return this.store.copyRowsNative(request)
   }
 
   stageRows(commit: SessionRowCommit, expectedRevision: number | null) {
