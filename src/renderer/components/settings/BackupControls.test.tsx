@@ -16,7 +16,7 @@ const backup = vi.hoisted(() => ({
   getConversationNames: vi.fn(),
 }))
 vi.mock('@/app/renderer-backup', () => ({ rendererBackupService: backup }))
-vi.mock('@chatbox/core/backup-import', () => ({ inspectBackup: backup.preview }))
+vi.mock('@chatbox/core/backup-import', () => ({ previewBackup: backup.preview }))
 vi.mock('./BackupDialog', () => ({
   BackupDialog: ({
     opened,
@@ -75,7 +75,11 @@ beforeEach(() => {
   })
   backup.preview.mockResolvedValue({
     formatVersion: 3,
-    selection: { sessions: true, settings: true, copilots: false, credentials: false },
+    archiveId: 'job',
+    complete: true,
+    sessions: [],
+    resources: { count: 0, bytes: 0 },
+    globals: { settings: true, copilots: false, credentials: false, keys: [] },
   })
 })
 
@@ -237,10 +241,17 @@ it.each([
   ['backup.json', 'application/json', 1],
   ['backup.zip', 'application/zip', 2],
   ['backup.zip', 'application/zip', 3],
-])('previews %s (%s, V%s) and requires overwrite confirmation', async (filename, mime, formatVersion) => {
+])('previews %s (V%s) and only restores after explicit confirmation', async (filename, mime, formatVersion) => {
   backup.preview.mockResolvedValue({
     formatVersion,
-    selection: { sessions: true, settings: true, copilots: false, credentials: formatVersion !== 3 },
+    archiveId: 'job',
+    complete: true,
+    sessions: [
+      { id: 'a', name: 'Alpha', messageCount: 1, updatedAt: 0, conflict: true, localName: 'Local Alpha' },
+      { id: 'c', name: 'Gamma', messageCount: 2, updatedAt: 0, conflict: false },
+    ],
+    resources: { count: 0, bytes: 0 },
+    globals: { settings: true, copilots: false, credentials: formatVersion !== 3, keys: ['settings'] },
   })
   await show()
   const file = new File(['backup'], filename, { type: mime })
@@ -249,29 +260,59 @@ it.each([
   expect(input.getAttribute('accept')).toContain('.json')
   expect(input.getAttribute('accept')).toContain('.zip')
   fireEvent.change(input, { target: { files: [file] } })
-  const dialog = within(await screen.findByRole('dialog', { name: 'Import Backup' }))
+  const dialog = within(await screen.findByRole('dialog', { name: 'Review and confirm restore' }))
   expect(backup.preview).toHaveBeenCalledWith(file)
   expect(backup.import).not.toHaveBeenCalled()
-  expect(
-    dialog.getByText(
-      'Settings import also replaces saved credentials, including clearing credentials that are absent from the backup.'
-    )
-  ).toBeTruthy()
-  fireEvent.click(dialog.getByRole('button', { name: 'Import Backup' }))
-  await waitFor(() => expect(backup.import).toHaveBeenCalledWith(file))
+  // Conflict and new conversations are both listed with their restore actions.
+  expect(dialog.getByText('Alpha')).toBeTruthy()
+  expect(dialog.getByText('Gamma')).toBeTruthy()
+  expect(dialog.getByText('Local: Local Alpha')).toBeTruthy()
+  // Keep the local copy of the conflicting conversation, then confirm.
+  fireEvent.click(dialog.getByRole('radio', { name: 'Keep local (skip this one)' }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Restore selected data' }))
+  await waitFor(() => expect(backup.import).toHaveBeenCalledTimes(1))
+  const [, choices] = backup.import.mock.calls[0]
+  expect(choices.excludedSessionIds.has('a')).toBe(true)
+  expect(choices.sessionDecisions.get('c')).toBe('use-backup')
 })
 
-it.each([1, 2])('does not warn about replacing credentials for a V%s memory-only backup', async (formatVersion) => {
+it.each([1, 2])('lists a V%s memory-only backup without conversations', async (formatVersion) => {
   backup.preview.mockResolvedValue({
     formatVersion,
-    selection: { sessions: false, settings: true, copilots: false, credentials: false },
+    archiveId: 'job',
+    complete: true,
+    sessions: [],
+    resources: { count: 0, bytes: 0 },
+    globals: { settings: true, copilots: false, credentials: false, keys: ['settings'] },
   })
   await show()
   const input = document.querySelector('input[type="file"]')
   if (!input) throw new Error('Missing backup picker')
   fireEvent.change(input, { target: { files: [new File(['backup'], 'backup.json')] } })
-  const dialog = within(await screen.findByRole('dialog', { name: 'Import Backup' }))
-  expect(dialog.queryByText(/Settings import also replaces saved credentials/)).toBeNull()
+  const dialog = within(await screen.findByRole('dialog', { name: 'Review and confirm restore' }))
+  expect(dialog.getByText('This backup contains no conversations.')).toBeTruthy()
+})
+
+it('blocks restore and keeps local data untouched when the archive is damaged', async () => {
+  backup.preview.mockResolvedValue({
+    formatVersion: 3,
+    archiveId: 'job',
+    complete: false,
+    integrityError: 'Backup completion marker is missing',
+    sessions: [{ id: 'a', name: 'Alpha', messageCount: 1, updatedAt: 0, conflict: true }],
+    resources: { count: 0, bytes: 0 },
+    globals: { settings: false, copilots: false, credentials: false, keys: [] },
+  })
+  await show()
+  const input = document.querySelector('input[type="file"]')
+  if (!input) throw new Error('Missing backup picker')
+  fireEvent.change(input, { target: { files: [new File(['backup'], 'broken.zip')] } })
+  const dialog = within(await screen.findByRole('dialog', { name: 'Review and confirm restore' }))
+  expect(dialog.getByText('This backup cannot be restored')).toBeTruthy()
+  expect(dialog.getByText('Backup completion marker is missing')).toBeTruthy()
+  const restore = dialog.getByRole('button', { name: 'Restore selected data' }) as HTMLButtonElement
+  expect(restore.disabled).toBe(true)
+  expect(backup.import).not.toHaveBeenCalled()
 })
 
 it.each([1, 2])('reports %i skipped attachments that are missing locally after export', async (count) => {

@@ -86,6 +86,9 @@ class Workspace implements BackupWorkspace {
   async get(table: string, key: string) {
     return this.tables.get(table)?.get(key) ?? null
   }
+  async delete(table: string, key: string) {
+    return this.tables.get(table)?.delete(key) ?? false
+  }
   async *entries(table: string) {
     for (const [key, value] of this.tables.get(table) ?? []) yield { key, value }
   }
@@ -645,6 +648,30 @@ describe('published backup import', () => {
     })
     expect(result.importReport).toMatchObject({ importedSessions: 0, skippedRecords: 104, issueCount: 104 })
     expect(result.importReport?.issues).toHaveLength(100)
+  })
+
+  it('applies keep-local and save-copy decisions to legacy V1 sessions', async () => {
+    const entries = Object.fromEntries(
+      [session('a'), session('b')].map((item) => [`session:${item.id}`, item])
+    )
+    const restored = target()
+    await importBackup({
+      ...importOptions,
+      source: source(json(entries)),
+      workspace: new Workspace(),
+      target: restored.target,
+      selection: {
+        excludedSessionIds: new Set(['a']),
+        sessionDecisions: new Map([['b', 'save-copy']]),
+      },
+      generateCopyId: () => 'b-copy',
+    })
+    expect([...restored.sessions.keys()]).toEqual(['b-copy'])
+    const rows = restored.sessions.get('b-copy')!
+    expect(rows[0]).toMatchObject({ type: 'session', session: { id: 'b-copy' } })
+    expect(rows.slice(1).every((row) =>
+      row.type === 'thread' ? row.thread.sessionId === 'b-copy' : row.type === 'message' && row.message.sessionId === 'b-copy'
+    )).toBe(true)
   })
 
   it('imports a V2 export whose missing attachment was skipped', async () => {

@@ -148,6 +148,9 @@ function setup() {
     async get(table, key) {
       return tables.get(table)?.get(key) ?? null
     },
+    async delete(table, key) {
+      return tables.get(table)?.delete(key) ?? false
+    },
     async *entries(table) {
       for (const [key, value] of tables.get(table) ?? []) yield { key, value }
     },
@@ -233,7 +236,9 @@ describe('incremental backup host import', () => {
       target = createBackupImportTarget(f.options)
     await target.begin(manifest)
     await target.appendRecords(backupRecords(incoming))
-    expect(await target.prepare()).toMatchObject({ importedSessions: 1, importedMessages: 2 })
+    await target.prepare()
+    await target.commit!()
+    expect(target.getSummary()).toMatchObject({ importedSessions: 1, importedMessages: 2 })
     await target.cleanup()
 
     const reopenedRows = new SqlSessionRowStore(f.database),
@@ -269,6 +274,7 @@ describe('incremental backup host import', () => {
     await target.begin(manifest)
     await target.appendRecords(input)
     await target.prepare()
+    await target.commit!()
     await target.cleanup()
     expect(readLegacy).not.toHaveBeenCalled()
     expect(ensureRows).not.toHaveBeenCalled()
@@ -282,23 +288,25 @@ describe('incremental backup host import', () => {
     expect((await f.rows.readCommit('A'))?.revision).toBe(2)
   })
 
-  it.each(['complete', 'cancel'])('cleans import candidates and preserves published sessions (%s)', async (outcome) => {
+  it.each(['complete', 'cancel'])('cleans import candidates after commit or full cancellation (%s)', async (outcome) => {
     const f = setup(),
       target = createBackupImportTarget(f.options),
       dispose = vi.spyOn(f.rows, 'disposeImportRows')
     const controller = new AbortController()
     await target.begin(manifest, undefined, controller.signal)
     for (const id of ['A', 'B', 'C']) await target.appendRecords(backupRecords(fixture(id)))
-    if (outcome === 'complete') await target.prepare()
-    else {
+    if (outcome === 'complete') {
+      await target.prepare()
+      await target.commit!()
+    } else {
       controller.abort()
       await expect(target.prepare()).rejects.toThrow()
     }
     await target.cleanup()
     if (outcome === 'complete') expect(dispose).not.toHaveBeenCalled()
-    else expect(dispose).toHaveBeenCalledExactlyOnceWith(sessionImportCandidateId(f.options.jobId, 'C'))
+    else expect(dispose).toHaveBeenCalled()
     await f.workspace.dispose()
-    expect(await f.rows.listSessionIds()).toEqual(outcome === 'complete' ? ['A', 'B', 'C'] : ['A', 'B'])
+    expect(await f.rows.listSessionIds()).toEqual(outcome === 'complete' ? ['A', 'B', 'C'] : [])
     expect(await f.database.query('SELECT * FROM session_messages_staging')).toEqual([])
     expect(await f.database.query('SELECT * FROM session_threads_staging')).toEqual([])
     expect(await f.database.query('SELECT * FROM session_row_local_metadata')).toEqual([])
@@ -310,6 +318,8 @@ describe('incremental backup host import', () => {
       target = createBackupImportTarget(f.options)
     await target.begin(manifest)
     await target.appendRecords(backupRecords(fixture('published')))
+    await target.prepare()
+    await target.commit!()
     await target.appendRecords(backupRecords(fixture('unfinished')))
     const dispose = vi.spyOn(f.rows, 'disposeImportRows')
     const reopened = new SqlSessionRowStore(f.database)
@@ -317,7 +327,6 @@ describe('incremental backup host import', () => {
     await cleanupBackupImport({ ...f.options, rows: reopened })
     expect(dispose).not.toHaveBeenCalled()
     expect(startupDispose.mock.calls.map(([id]) => id)).toEqual([
-      sessionImportCandidateId(f.options.jobId, 'published'),
       sessionImportCandidateId(f.options.jobId, 'unfinished'),
     ])
     expect(await reopened.listSessionIds()).toEqual(['published'])
@@ -351,9 +360,10 @@ describe('incremental backup host import', () => {
     await target.begin(manifest)
     await target.appendRecords(backupRecords(fixture('A', 'new')))
     await target.prepare()
+    await target.commit!()
     const cleanup = vi.spyOn(f.resources, 'cleanup').mockRejectedValueOnce(new Error('cleanup unavailable'))
     await expect(target.cleanup()).rejects.toThrow('cleanup unavailable')
-    expect(f.tables.get('import-candidates')?.size).toBe(1)
+    expect(f.tables.get('import-candidates')?.size ?? 0).toBe(0)
     await target.cleanup()
     expect(cleanup).toHaveBeenCalledTimes(2)
     expect(dispose).not.toHaveBeenCalled()
@@ -402,10 +412,11 @@ describe('incremental backup host import', () => {
     expect(prepare).not.toHaveBeenCalled()
     await target.prepare({ sessionId: 's', forks })
     expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.any(Function), forks)
-    expect(target.getSummary()).toMatchObject({ importedSessions: 1, importedMessages: 2 })
     await target.appendRecords(backupRecords(fixture('next')))
     await target.prepare()
     expect(prepare).toHaveBeenLastCalledWith(expect.any(Function), undefined)
+    await target.commit!()
+    expect(target.getSummary()).toMatchObject({ importedSessions: 2, importedMessages: 4 })
     await target.cleanup()
   })
 
@@ -429,6 +440,9 @@ describe('incremental backup host import', () => {
     )
     await target.appendRecords(backupRecords(fixture()))
     await target.prepare()
+    // Nothing is written before the final commit.
+    expect(set).not.toHaveBeenCalled()
+    await target.commit!()
     expect(set).toHaveBeenCalledExactlyOnceWith(GLOBAL_KEYS.copilots, [])
     expect(await f.storage.get(GLOBAL_KEYS.settings)).toEqual({ language: 'zh-Hans' })
     expect(await f.storage.get(GLOBAL_KEYS.memories)).toEqual(localMemories)
@@ -449,13 +463,14 @@ describe('incremental backup host import', () => {
     })
     await target.appendRecords([{ type: 'global', category: 'settings', id: 'settings', value: {} }])
     await target.prepare()
+    await target.commit!()
     expect(await f.storage.get(GLOBAL_KEYS.settings)).toEqual({ memoryStateToken: expect.any(String) })
     expect(await f.storage.get(GLOBAL_KEYS.memories)).toEqual([])
     expect(target.getSummary().importedGlobals).toBe(2)
     await target.cleanup()
   })
 
-  it('publishes each complete resource and retains it after a later failure', async () => {
+  it('stages each complete resource and publishes it only at commit', async () => {
     const f = setup(),
       target = createBackupImportTarget(f.options)
     f.liveResources.set('key', new TextEncoder().encode('old'))
@@ -464,14 +479,17 @@ describe('incremental backup host import', () => {
     await first.write(new TextEncoder().encode('new'))
     expect(new TextDecoder().decode(f.liveResources.get('key'))).toBe('old')
     await first.close()
-    expect(new TextDecoder().decode(f.liveResources.get('key'))).toBe('new')
+    // Staged but not visible yet.
+    expect(new TextDecoder().decode(f.liveResources.get('key'))).toBe('old')
     await first.close()
     expect(target.getSummary().importedResources).toBe(1)
+    await target.commit!()
+    expect(new TextDecoder().decode(f.liveResources.get('key'))).toBe('new')
     await cleanupBackupImport(f.options)
     expect(new TextDecoder().decode(f.liveResources.get('key'))).toBe('new')
   })
 
-  it('commits the preceding session at the next header and discards only the unfinished candidate', async () => {
+  it('stages every conversation invisibly and publishes them together at commit', async () => {
     const f = setup(),
       target = createBackupImportTarget(f.options)
     await f.seed(fixture('A', 'old A'))
@@ -480,23 +498,26 @@ describe('incremental backup host import', () => {
     await target.appendRecords(backupRecords(fixture('A', 'new A')))
     expect((await f.rows.readCommit('A'))?.record.name).toBe('old A')
     await target.appendRecords(backupRecords(fixture('B', 'new B')))
-    expect((await f.rows.readCommit('A'))?.record.name).toBe('new A')
+    expect((await f.rows.readCommit('A'))?.record.name).toBe('old A')
     expect((await f.rows.readCommit('B'))?.record.name).toBe('old B')
-    expect(target.getSummary()).toMatchObject({ importedSessions: 1, importedMessages: 2 })
+    await target.prepare()
+    await target.commit!()
+    expect(target.getSummary()).toMatchObject({ importedSessions: 2, importedMessages: 4 })
     await cleanupBackupImport(f.options)
     expect((await f.rows.readCommit('A'))?.record.name).toBe('new A')
-    expect((await f.rows.readCommit('B'))?.record.name).toBe('old B')
+    expect((await f.rows.readCommit('B'))?.record.name).toBe('new B')
   })
 
-  it('retains a published session and actual counts when its metadata projection fails', async () => {
+  it('keeps the row commit recoverable when its metadata projection fails at commit', async () => {
     const f = setup(),
       target = createBackupImportTarget(f.options),
       dispose = vi.spyOn(f.rows, 'disposeImportRows')
     await f.seed(fixture('s', 'old'))
     await target.begin(manifest)
     await target.appendRecords(backupRecords(fixture('s', 'new')))
+    await target.prepare()
     vi.spyOn(f.metadata, 'createMany').mockRejectedValueOnce(new Error('projection failed'))
-    await expect(target.prepare()).rejects.toThrow('list could not be updated')
+    await expect(target.commit!()).rejects.toThrow('list could not be updated')
     expect(target.getSummary()).toMatchObject({ importedSessions: 1, importedMessages: 2 })
     await target.cleanup()
     expect(dispose).not.toHaveBeenCalled()
@@ -515,6 +536,7 @@ describe('incremental backup host import', () => {
       ...backupRecords(fixture('new', 'saved rows')),
     ])
     await target.prepare()
+    await target.commit!()
     expect(setRecord).not.toHaveBeenCalled()
     expect(await f.records.getRecord('legacy')).toEqual(legacy)
     expect(await f.records.getRecord('new')).toBeNull()
@@ -523,7 +545,7 @@ describe('incremental backup host import', () => {
     expect((await f.rows.readCommit('new'))?.record.name).toBe('saved rows')
   })
 
-  it('validates the global collection before writing and retains earlier keys on a storage failure', async () => {
+  it('validates the global collection while staging and surfaces storage failures at commit', async () => {
     const f = setup(),
       target = createBackupImportTarget(f.options)
     await target.begin({ ...manifest, selection: { ...manifest.selection, settings: true } })
@@ -533,14 +555,15 @@ describe('incremental backup host import', () => {
       if (key === GLOBAL_KEYS.memories) throw new Error('disk full')
       return set(key, value)
     })
-    await expect(target.prepare()).rejects.toThrow('disk full')
+    await target.prepare()
+    expect(await f.storage.get(GLOBAL_KEYS.settings)).toBeNull()
+    await expect(target.commit!()).rejects.toThrow('disk full')
     expect(await f.storage.get(GLOBAL_KEYS.settings)).toMatchObject({ language: 'en' })
-    expect(target.getSummary().importedGlobals).toBe(1)
     await cleanupBackupImport(f.options)
     expect(await f.storage.get(GLOBAL_KEYS.settings)).toMatchObject({ language: 'en' })
   })
 
-  it('keeps committed resources when cancellation prevents session publication', async () => {
+  it('publishes neither resources nor sessions when cancellation prevents the commit', async () => {
     const f = setup(),
       target = createBackupImportTarget(f.options),
       controller = new AbortController()
@@ -551,11 +574,11 @@ describe('incremental backup host import', () => {
     await expect(target.prepare()).rejects.toThrow()
     await cleanupBackupImport(f.options)
     expect(await f.rows.readCommit('s')).toBeNull()
-    expect(new TextDecoder().decode(f.liveResources.get('key'))).toBe('new')
+    expect(f.liveResources.get('key')).toBeUndefined()
     expect(target.getSummary()).toMatchObject({ importedSessions: 0, importedResources: 1 })
   })
 
-  it('reports committed sessions through the real importer when a later row is malformed', async () => {
+  it('publishes nothing when a later conversation row is malformed', async () => {
     const f = setup()
     await f.seed(fixture('A', 'old A'))
     await f.seed(fixture('B', 'old B'))
@@ -576,10 +599,10 @@ describe('incremental backup host import', () => {
       target: createBackupImportTarget(f.options),
     }).catch((error: unknown) => error)
     expect(getBackupImportPartialResult(error)?.importReport).toMatchObject({
-      importedSessions: 1,
-      importedMessages: 2,
+      importedSessions: 0,
+      importedMessages: 0,
     })
-    expect((await f.rows.readCommit('A'))?.record.name).toBe('new A')
+    expect((await f.rows.readCommit('A'))?.record.name).toBe('old A')
     expect((await f.rows.readCommit('B'))?.record.name).toBe('old B')
   })
 
@@ -608,6 +631,46 @@ describe('incremental backup host import', () => {
     expect((await f.rows.readCommit('A'))?.record.name).toBe('old A')
   })
 
+  it('publishes no sessions, resources or settings when the completion marker is missing', async () => {
+    const f = setup()
+    await f.seed(fixture('A', 'local A'))
+    await f.storage.set(GLOBAL_KEYS.settings, { language: 'keep-me' })
+    f.liveResources.set('resource:共享', new TextEncoder().encode('local attachment'))
+    const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+    const incoming = backupRecords(fixture('A', 'backup A'))
+    const bytes = zipSync({
+      'manifest.json': encode(manifest),
+      'resources.jsonl': new Uint8Array(),
+      'sessions/A.jsonl': new TextEncoder().encode(incoming.map((row) => JSON.stringify(row)).join('\n') + '\n'),
+      // No complete.json: truncated or damaged archive.
+    })
+    const publish = vi.spyOn(f.resources, 'publish')
+    const error = await importBackupV3({
+      source: { size: bytes.length, readBytes: async (offset, length) => bytes.slice(offset, offset + length) },
+      workspace: f.workspace,
+      target: createBackupImportTarget(f.options),
+    }).catch((error: unknown) => error)
+    expect(error).toBeInstanceOf(Error)
+    expect(publish).not.toHaveBeenCalled()
+    expect((await f.rows.readCommit('A'))?.record.name).toBe('local A')
+    expect(await f.storage.get(GLOBAL_KEYS.settings)).toEqual({ language: 'keep-me' })
+    expect(new TextDecoder().decode(f.liveResources.get('resource:共享'))).toBe('local attachment')
+    // A retry with a valid archive restores normally.
+    const valid = zipSync({
+      'manifest.json': encode(manifest),
+      'resources.jsonl': new Uint8Array(),
+      'sessions/A.jsonl': new TextEncoder().encode(incoming.map((row) => JSON.stringify(row)).join('\n') + '\n'),
+      'complete.json': encode({ archiveId: manifest.archiveId }),
+    })
+    const result = await importBackupV3({
+      source: { size: valid.length, readBytes: async (offset, length) => valid.slice(offset, offset + length) },
+      workspace: f.workspace,
+      target: createBackupImportTarget(f.options),
+    })
+    expect(result.importReport?.importedSessions).toBe(1)
+    expect((await f.rows.readCommit('A'))?.record.name).toBe('backup A')
+  })
+
   it('preserves imported metadata order and exports only selected conversations', async () => {
     const f = setup(),
       target = createBackupImportTarget(f.options)
@@ -618,6 +681,7 @@ describe('incremental backup host import', () => {
     await target.begin(manifest)
     await target.appendRecords(incoming)
     await target.prepare()
+    await target.commit!()
     await target.cleanup()
     expect(await f.metadata.getById('chosen')).toMatchObject({ sortOrder: 50, createdAt: 10 })
     const ensure = vi.spyOn(f.options, 'ensureRows'),
@@ -775,7 +839,9 @@ it('imports healthy sessions while preserving an existing session whose candidat
   const target = createBackupImportTarget(f.options)
   await target.begin(manifest, (issue) => issues.push(issue))
   await target.appendRecords([...backupRecords(broken), ...backupRecords(healthy)])
-  expect(await target.prepare()).toMatchObject({ importedSessions: 1, importedMessages: 2, skippedRecords: 4 })
+  await target.prepare()
+  await target.commit!()
+  expect(target.getSummary()).toMatchObject({ importedSessions: 1, importedMessages: 2, skippedRecords: 4 })
   await target.cleanup()
   expect(await f.rows.readSnapshot('broken')).toEqual(before)
   expect((await f.rows.readSnapshot('healthy'))?.rows.messages.map((row) => row.message)).toEqual(

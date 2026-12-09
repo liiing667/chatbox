@@ -74,6 +74,8 @@ export interface BackupWorkspace {
   openFile(name: string): Promise<ClosableByteSource>
   put(table: string, key: string, value: string): Promise<boolean>
   get(table: string, key: string): Promise<string | null>
+  /** Removes one catalog entry. Returns false when the key was already absent. */
+  delete?(table: string, key: string): Promise<boolean>
   entries(table: string): AsyncIterable<{ key: string; value: string }>
   dispose(): Promise<void>
 }
@@ -110,6 +112,53 @@ export interface BackupImportContext {
   /** Exact global storage keys present in an input whose collections are optional. */
   includedGlobalKeys?: readonly string[]
 }
+
+/** How a single conversation whose ID already exists locally is handled during restore. */
+export type BackupSessionDecision = 'keep-local' | 'use-backup' | 'save-copy'
+
+/** Per-conversation restore choices. Unknown IDs default to importing the backup conversation. */
+export type BackupSessionDecisions = ReadonlyMap<string, BackupSessionDecision>
+
+export interface BackupImportSelection extends BackupImportContext {
+  /** Session IDs excluded from the restore; their local data stays untouched. */
+  excludedSessionIds?: ReadonlySet<string>
+  /** Per-session conflict choices applied when the ID already exists on this device. */
+  sessionDecisions?: BackupSessionDecisions
+}
+
+/** One conversation listed by the preview, classified against the current local data. */
+export interface BackupPreviewSession {
+  /** Backup conversation ID. A copy is published under a different generated ID. */
+  id: string
+  name: string
+  messageCount: number
+  updatedAt: number
+  /** True when a local conversation with the same ID already exists. */
+  conflict: boolean
+  localName?: string
+}
+
+export interface BackupPreviewGlobals {
+  settings: boolean
+  copilots: boolean
+  credentials: boolean
+  /** Local storage keys that will be overwritten or cleared by the restore. */
+  keys: readonly string[]
+}
+
+/** Lightweight, read-only inspection result used to build the restore confirmation screen. */
+export interface BackupPreview {
+  formatVersion: 1 | 2 | 3
+  archiveId: string
+  createdAt?: string
+  sessions: BackupPreviewSession[]
+  resources: { count: number; bytes: number }
+  globals: BackupPreviewGlobals
+  /** True when a completion marker exists and every control file parsed successfully. */
+  complete: boolean
+  /** Human-readable reason the archive cannot be restored, when complete is false. */
+  integrityError?: string
+}
 /** Projections produced by an internal converter for one complete conversation. */
 export interface BackupImportProjections {
   sessionId: string
@@ -131,6 +180,29 @@ export interface BackupImportTarget {
   getSummary(): BackupImportSummary
   /** Deletes only task-owned temporary data, never previously published values. */
   cleanup(): Promise<void>
+  /**
+   * Publishes every staged candidate at once. No candidate is visible before this call,
+   * so a failed or missing commit (including corrupt archives) never changes local data.
+   */
+  commit?(): Promise<void>
+}
+
+export interface PreviewBackupOptions extends BackupOptions {
+  /** Local conversation IDs used to classify entries as new or conflicting. */
+  localSessionIds?: ReadonlySet<string>
+  /** Local conversation names keyed by ID, for conflict display. */
+  localSessionNames?: ReadonlyMap<string, string>
+  /** Local global storage keys, used to report which settings will change. */
+  localGlobalKeys?: ReadonlySet<string>
+}
+
+export interface StagedBackupImportOptions extends ImportBackupV3Options {
+  /** Conflict and exclusion choices resolved during the confirmation step. */
+  selection?: BackupImportSelection
+  /** Generates the destination ID for a "save copy" conversation. */
+  generateCopyId?: (session: BackupSession) => Promise<string> | string
+  /** Builds the display name for a "save copy" conversation. Defaults to "<name> (copy)". */
+  generateCopyName?: (session: BackupSession) => string
 }
 export interface BackupLimits {
   maxRecordBytes: number

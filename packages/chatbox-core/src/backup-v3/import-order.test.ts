@@ -82,6 +82,7 @@ function setup() {
       return true
     }),
     get: vi.fn(async (table: string, key: string) => tables.get(table)?.get(key) ?? null),
+    delete: vi.fn(async (table: string, key: string) => tables.get(table)?.delete(key) ?? false),
     async *entries(table) {
       for (const [key, value] of tables.get(table) ?? []) yield { key, value }
     },
@@ -233,7 +234,7 @@ describe('V3 candidate batch validation', () => {
     expect(f.options.resources.publish).not.toHaveBeenCalled()
   })
 
-  it('keeps file ownership and publication atomic when orphan rows or duplicate headers appear', async () => {
+  it('publishes nothing when orphan rows or duplicate headers make the archive invalid', async () => {
     const f = setup()
     const original = fixture('A', 1)
     original.record.name = 'local'
@@ -248,10 +249,10 @@ describe('V3 candidate batch validation', () => {
     }
     expect(failure).toBeDefined()
     const report = getBackupImportPartialResult(failure)?.importReport
-    expect(report).toMatchObject({ importedSessions: 1, importedMessages: 1, skippedRecords: 3 })
+    expect(report).toMatchObject({ importedSessions: 0, importedMessages: 0, skippedRecords: 3 })
     expect(report?.issues.map((issue) => issue.code)).toEqual(['missing-session', 'missing-session', 'record-order'])
     expect((await f.rows.readCommit('A'))?.record.name).toBe('local')
-    expect(await f.rows.readCommit('B')).not.toBeNull()
+    expect(await f.rows.readCommit('B')).toBeNull()
     expect(await f.rows.readCommit('C')).toBeNull()
   })
 

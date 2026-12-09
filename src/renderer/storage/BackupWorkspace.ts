@@ -188,6 +188,18 @@ export class IndexedDBBackupWorkspace implements BackupWorkspace {
     )) as CatalogEntry | undefined
     return entry?.value ?? null
   }
+  async delete(table: string, key: string): Promise<boolean> {
+    const db = await this.initialize()
+    const entry = (await request(
+      db.transaction('catalog').objectStore('catalog').index('key').get([this.jobId, table, key])
+    )) as CatalogEntry | undefined
+    if (!entry) return false
+    const tx = db.transaction('catalog', 'readwrite'),
+      done = complete(tx)
+    tx.objectStore('catalog').delete(entry.id)
+    await done
+    return true
+  }
   async *entries(table: string): AsyncIterable<{ key: string; value: string }> {
     const db = await this.initialize()
     let after = 0

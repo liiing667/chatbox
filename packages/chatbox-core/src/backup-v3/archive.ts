@@ -44,6 +44,7 @@ import type {
   BackupResult,
   ExportBackupV3Options,
   ImportBackupV3Options,
+  StagedBackupImportOptions,
 } from './types'
 
 const CONTROL_BYTES = 128 * 1024
@@ -87,6 +88,28 @@ function zipOptions(limits: BackupLimits, signal?: AbortSignal): ZipReadOptions 
 }
 function checkTotal(bytes: number, limits: BackupLimits) {
   if (bytes > limits.maxUncompressedBytes) throw new Error('Backup exceeds its total uncompressed byte budget')
+}
+
+/** Produces the new ID for a "save copy" conversation; defaults to a time-suffixed ID. */
+function rewriteSessionIdentity(
+  record: Extract<BackupBusinessRecord, { type: 'session' }>,
+  previousId: string,
+  copyId: string,
+  copyName?: string
+): Extract<BackupBusinessRecord, { type: 'session' }> {
+  if (record.session.id !== previousId) throw new Error('Conversation header identity does not match its file')
+  return {
+    ...record,
+    session: { ...record.session, id: copyId, name: copyName ?? `${record.session.name ?? previousId} (copy)` },
+  }
+}
+
+function rewriteRowSessionIdentity(
+  record: Extract<BackupBusinessRecord, { type: 'thread' } | { type: 'message' }>,
+  copyId: string
+): BackupBusinessRecord {
+  if (record.type === 'thread') return { ...record, thread: { ...record.thread, sessionId: copyId } }
+  return { ...record, message: { ...record.message, sessionId: copyId } }
 }
 
 /** Exports bounded source rows and resources into one archive. */
@@ -369,9 +392,11 @@ export async function readBackupV3Manifest(source: ByteSource, options: BackupOp
 }
 
 /** Reads business rows once and retains each resource/value/session as soon as it is published. */
-export async function importBackupV3(options: ImportBackupV3Options): Promise<BackupResult> {
+export async function importBackupV3(options: StagedBackupImportOptions): Promise<BackupResult> {
   const { source, workspace, target, signal } = options
   const limits = resolveBackupLimits(options.limits)
+  const excludedSessions = options.selection?.excludedSessionIds ?? new Set<string>()
+  const sessionDecisions = options.selection?.sessionDecisions ?? new Map()
   const notify = progress(options)
   const importReport: BackupImportReport = {
     importedSessions: 0,
@@ -619,6 +644,21 @@ export async function importBackupV3(options: ImportBackupV3Options): Promise<Ba
         streamEntry: () => true,
         onStreamEntry: async (entry) => {
           const expectedId = backupSessionId(entry.path)
+          if (excludedSessions.has(expectedId)) {
+            // Drain and CRC-check the file without retaining or publishing any row.
+            for await (const _ of trackedData(entry.data, entry.path)) {
+              throwIfAborted(signal)
+            }
+            return
+          }
+          const decision = sessionDecisions.get(expectedId)
+          let activeCopyId: string | null = null
+          if (decision === 'keep-local') {
+            for await (const _ of trackedData(entry.data, entry.path)) {
+              throwIfAborted(signal)
+            }
+            return
+          }
           let hasHeader = false
           for await (const line of decodeJsonLines(
             trackedData(entry.data, entry.path),
@@ -626,19 +666,37 @@ export async function importBackupV3(options: ImportBackupV3Options): Promise<Ba
             signal,
             options.codec
           )) {
-            const record = parseBackupRecord(line.value)
+            let record = parseBackupRecord(line.value)
             if (record.type !== 'session' && record.type !== 'thread' && record.type !== 'message')
               throw new Error('Conversation file contains a non-conversation record')
             counts[record.type]++
             try {
-              const sessionId =
+              let sessionId =
                 record.type === 'session'
                   ? record.session.id
                   : record.type === 'thread'
                     ? record.thread.sessionId
                     : record.message.sessionId
+              let orderId = expectedId
+              if (record.type === 'session' && decision === 'save-copy') {
+                const copyId = options.generateCopyId
+                  ? await options.generateCopyId(record.session)
+                  : `${record.session.id}-copy-${Date.now().toString(36)}`
+                const copyName = options.generateCopyName
+                  ? options.generateCopyName(record.session)
+                  : `${record.session.name ?? expectedId} (copy)`
+                record = rewriteSessionIdentity(record, expectedId, copyId, copyName)
+                sessionId = copyId
+                orderId = copyId
+                activeCopyId = copyId
+                await workspace.put('session-copies', expectedId, copyId)
+              } else if (activeCopyId && (record.type === 'thread' || record.type === 'message')) {
+                record = rewriteRowSessionIdentity(record, activeCopyId)
+                sessionId = activeCopyId
+                orderId = activeCopyId
+              }
               if (
-                sessionId !== expectedId ||
+                sessionId !== orderId ||
                 (record.type === 'session' && hasHeader) ||
                 (record.type !== 'session' && !hasHeader)
               ) {
@@ -647,7 +705,9 @@ export async function importBackupV3(options: ImportBackupV3Options): Promise<Ba
                     ? record.session.id
                     : record.type === 'thread'
                       ? record.thread.threadId
-                      : record.message.messageId
+                      : record.type === 'message'
+                        ? record.message.messageId
+                        : ''
                 reportIssue({
                   code: record.type === 'session' ? 'record-order' : 'missing-session',
                   objectId,
@@ -716,8 +776,6 @@ export async function importBackupV3(options: ImportBackupV3Options): Promise<Ba
     for await (const { key, value } of workspace.entries('resource-refs')) await reportMissing(key, JSON.parse(value))
     for await (const { key } of workspace.entries('resource-catalog')) await reportMissing(key)
     throwIfAborted(signal)
-    notify({ phase: 'publishing' })
-    await target.prepare()
     notify({ phase: 'validating' })
     let complete: BackupComplete | undefined
     await readZipFileEntries(
@@ -730,6 +788,11 @@ export async function importBackupV3(options: ImportBackupV3Options): Promise<Ba
     if (!complete) throw new Error('Backup completion marker is missing')
     if (complete.archiveId !== scanned.manifest.archiveId) throw new Error('Backup archive IDs do not match')
     throwIfAborted(signal)
+    // All ZIP entries have now passed CRC/length/schema validation. Only here do staged
+    // candidates become visible: a corrupt or truncated archive never publishes anything.
+    notify({ phase: 'publishing' })
+    await target.prepare()
+    if (target.commit) await target.commit()
     notify({ phase: 'cleaning' })
     await cleanup()
     const completed = result()

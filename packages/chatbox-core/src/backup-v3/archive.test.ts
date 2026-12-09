@@ -82,6 +82,9 @@ class Workspace implements BackupWorkspace {
   async get(table: string, key: string) {
     return this.tables.get(table)?.get(key) ?? null
   }
+  async delete(table: string, key: string) {
+    return this.tables.get(table)?.delete(key) ?? false
+  }
   async *entries(table: string) {
     for (const [key, value] of this.tables.get(table) ?? []) yield { key, value }
   }
@@ -191,6 +194,8 @@ class Target implements BackupImportTarget {
   }
   async prepare(): Promise<BackupImportSummary | void> {
     this.prepared = true
+  }
+  async commit() {
     this.published = true
   }
   getSummary(): BackupImportSummary {
@@ -878,7 +883,7 @@ describe('V3 row archive', () => {
     expect(target.cleaned).toBe(true)
   })
 
-  it('keeps the first resource when a later resource fails ZIP CRC validation', async () => {
+  it('stages the first resource but publishes nothing when a later resource fails ZIP CRC validation', async () => {
     const { bytes } = await archive([...fixture('A', 'one'), ...fixture('B', 'two')])
     const damaged = bytes.slice()
     const view = new DataView(damaged.buffer, damaged.byteOffset, damaged.byteLength)
@@ -903,9 +908,10 @@ describe('V3 row archive', () => {
     })
     expect([...target.resources.keys()]).toEqual(['one'])
     expect(target.records).toHaveLength(0)
+    expect(target.published).toBe(false)
   })
 
-  it('publishes resources before business rows and keeps completed data if complete.json is invalid', async () => {
+  it('stages resources before business rows and publishes nothing when complete.json is invalid', async () => {
     const { bytes } = await archive()
     const edited = mutate(bytes, (entries) => {
       entries['complete.json'] = encoder.encode('{bad json')
@@ -919,13 +925,13 @@ describe('V3 row archive', () => {
     const error = await importBackupV3({ source: source(edited), workspace: new Workspace(), target }).catch(
       (error: unknown) => error
     )
-    expect(getBackupImportPartialResult(error)?.importReport).toMatchObject({
-      importedSessions: 1,
-      importedMessages: 1,
-      importedResources: 1,
-    })
-    expect(target.published).toBe(true)
+    expect(error).toBeInstanceOf(Error)
+    expect(getBackupImportPartialResult(error)).toBeDefined()
+    // Staging counters describe validated candidates, but none became visible.
+    expect(getBackupImportPartialResult(error)?.importReport).toMatchObject({ importedResources: 1 })
+    expect(target.published).toBe(false)
     expect(target.cleaned).toBe(true)
+    expect(target.records.length).toBeGreaterThan(0)
   })
 
   it('reports post-commit cleanup failure as successful import with cleanup pending', async () => {

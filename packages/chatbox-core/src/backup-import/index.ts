@@ -11,7 +11,7 @@ import type {
   BackupOptions,
   BackupProgress,
   BackupResult,
-  ImportBackupV3Options,
+  StagedBackupImportOptions,
 } from '../backup-v3/types'
 import type { ByteSource, ByteSink } from '../io'
 import { throwIfAborted } from '../utils/abort'
@@ -28,8 +28,9 @@ import {
 } from './readers'
 
 export type { BackupInspection } from './readers'
+export { previewBackup } from './preview'
 
-export interface ImportBackupOptions extends ImportBackupV3Options {
+export interface ImportBackupOptions extends StagedBackupImportOptions {
   archiveId: string
 }
 
@@ -49,7 +50,7 @@ export async function inspectBackup(source: ByteSource, options: BackupOptions =
   return { formatVersion: 2, selection: input.selection }
 }
 
-/** Adapts external JSON objects to the shared incremental import target. */
+/** Adapts external JSON objects to the shared two-phase import target. */
 export async function importBackup(options: ImportBackupOptions): Promise<BackupResult> {
   throwIfAborted(options.signal)
   let input: LegacyInput
@@ -65,6 +66,12 @@ export async function importBackup(options: ImportBackupOptions): Promise<Backup
   }
   return importLegacy(input, options)
 }
+
+/**
+ * Legacy formats carry no completion marker and their readers validate every consumed
+ * JSON/ZIP entry before handing it over, so staging plus a final commit still gives the
+ * all-or-nothing guarantee: nothing is visible until the whole input has been read.
+ */
 
 async function importLegacy(input: LegacyInput, options: ImportBackupOptions): Promise<BackupResult> {
   const { target, workspace, signal } = options
@@ -268,7 +275,31 @@ async function importLegacy(input: LegacyInput, options: ImportBackupOptions): P
         const { records, forks } = converted
         const first = records[0]
         if (first.type !== 'session') throw new Error('Converted conversation header is missing')
-        const id = first.session.id
+        let id = first.session.id
+        const decision = options.selection?.sessionDecisions?.get(id)
+        if (options.selection?.excludedSessionIds?.has(id) || decision === 'keep-local') return
+        if (decision === 'save-copy') {
+          const copyId = options.generateCopyId
+            ? await options.generateCopyId(first.session)
+            : `${id}-copy-${Date.now().toString(36)}`
+          const copyName = options.generateCopyName
+            ? options.generateCopyName(first.session)
+            : `${first.session.name ?? id} (copy)`
+          for (let index = 0; index < records.length; index++) {
+            const record = records[index]
+            if (record.type === 'session')
+              records[index] = {
+                ...record,
+                session: { ...record.session, id: copyId, name: copyName },
+              }
+            else if (record.type === 'thread')
+              records[index] = { ...record, thread: { ...record.thread, sessionId: copyId } }
+            else if (record.type === 'message')
+              records[index] = { ...record, message: { ...record.message, sessionId: copyId } }
+          }
+          id = copyId
+          first.session.id = copyId
+        }
         if (!(await workspace.put('legacy-session-ids', id, '1'))) {
           skipped++
           issue({
@@ -324,6 +355,8 @@ async function importLegacy(input: LegacyInput, options: ImportBackupOptions): P
         })
       }
     )
+    notify('publishing')
+    if (target.commit) await target.commit()
     notify('cleaning')
     await cleanup()
     notify('complete')

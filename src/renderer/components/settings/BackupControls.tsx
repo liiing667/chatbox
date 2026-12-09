@@ -1,6 +1,5 @@
 import type { BackupExportFormat } from '@chatbox/core/backup-export'
-import { inspectBackup } from '@chatbox/core/backup-import'
-import { type BackupResult, type BackupSelection, getBackupImportPartialResult } from '@chatbox/core/backup-v3'
+import { type BackupResult, type BackupPreview, type BackupSelection, getBackupImportPartialResult } from '@chatbox/core/backup-v3'
 import { isAbortError } from '@chatbox/core/utils/abort'
 import { Box, Button, Checkbox, FileButton, Radio, Stack, Text } from '@mantine/core'
 import { IconChevronDown, IconChevronRight, IconCircleCheck, IconInfoCircle } from '@tabler/icons-react'
@@ -11,6 +10,7 @@ import { type BackupConversationOption, BackupConversationSelector } from './Bac
 import { BackupDialog } from './BackupDialog'
 import classes from './BackupDialog.module.css'
 import { BackupImportReport } from './BackupImportReport'
+import { RestoreConfirmDialog, type RestoreChoices } from './RestoreConfirmDialog'
 import { SettingRow, SettingsSection } from './SettingsLayout'
 
 type Conversation = Omit<BackupConversationOption, 'selected'>
@@ -38,8 +38,9 @@ export function BackupControls() {
   const [isPreviewing, setIsPreviewing] = useState(false)
   const [preview, setPreview] = useState<{
     file: File
-    manifest: Awaited<ReturnType<typeof inspectBackup>>
+    detail: BackupPreview
   } | null>(null)
+  const [isRestoring, setIsRestoring] = useState(false)
   const [result, setResult] = useState<{
     operation: 'export' | 'import'
     title: string
@@ -139,8 +140,8 @@ export function BackupControls() {
     setIsPreviewing(true)
     setResult(null)
     try {
-      const manifest = await inspectBackup(file)
-      setPreview({ file, manifest })
+      const detail = await rendererBackupService.preview(file)
+      setPreview({ file, detail })
     } catch (error) {
       setResult({
         operation: 'import',
@@ -154,13 +155,14 @@ export function BackupControls() {
     }
   }
 
-  const importBackup = async () => {
+  const importBackup = async (choices?: RestoreChoices) => {
     if (!preview) return
     const file = preview.file
     setPreview(null)
     setResult(null)
+    setIsRestoring(true)
     try {
-      const imported = await rendererBackupService.import(file)
+      const imported = await rendererBackupService.import(file, choices)
       setResult({
         operation: 'import',
         title: t('Import completed'),
@@ -183,7 +185,7 @@ export function BackupControls() {
       if (partial) {
         setResult({
           operation: 'import',
-          title: t('Import incomplete. Completed changes have been kept.'),
+          title: t('Restore failed. No local data was changed.'),
           message: [
             isAbortError(error) ? t('Import cancelled.') : error instanceof Error ? error.message : String(error),
             partial.cleanupPending
@@ -200,7 +202,9 @@ export function BackupControls() {
       } else {
         setResult({
           operation: 'import',
-          title: isAbortError(error) ? t('Import incomplete. Completed changes have been kept.') : t('Import failed'),
+          title: isAbortError(error)
+            ? t('Restore cancelled. No local data was changed.')
+            : t('Import failed'),
           message: isAbortError(error)
             ? t('Import cancelled.')
             : error instanceof Error
@@ -209,6 +213,8 @@ export function BackupControls() {
           error: true,
         })
       }
+    } finally {
+      setIsRestoring(false)
     }
   }
 
@@ -234,7 +240,7 @@ export function BackupControls() {
           settingId="import-data"
           label={t('Import Backup')}
           description={t(
-            'Import takes effect immediately. Conversations, settings, and other data in the backup overwrite matching local records. Data not included in the backup is kept; importing does not clear all local data.'
+            'Preview the backup first and choose how each conflicting conversation is handled. Your local data is not changed until you confirm the restore. Data not included in the backup is kept; importing does not clear all local data.'
           )}
           control={
             <FileButton
@@ -463,52 +469,16 @@ export function BackupControls() {
           </div>
         </div>
       </BackupDialog>
-      <BackupDialog
-        opened={preview !== null}
-        onClose={() => setPreview(null)}
-        title={t('Import Backup')}
-        footer={
-          <>
-            <Button variant="default" onClick={() => setPreview(null)}>
-              {t('Cancel')}
-            </Button>
-            <Button onClick={() => void importBackup()}>{t('Import Backup')}</Button>
-          </>
-        }
-      >
-        {preview ? (
-          <Stack gap="md">
-            <Text size="sm" fw={500} style={{ overflowWrap: 'anywhere' }}>
-              {preview.file.name}
-            </Text>
-            <Text size="sm">
-              {[
-                preview.manifest.selection.sessions ? t('Conversations') : null,
-                preview.manifest.selection.settings ? t('Settings') : null,
-                preview.manifest.selection.copilots ? t('Copilots') : null,
-              ]
-                .filter(Boolean)
-                .join(', ')}
-            </Text>
-            <Text size="sm">
-              {t(
-                'Conversations and resources with matching IDs will be replaced. Included settings and copilots will replace local values.'
-              )}
-            </Text>
-            {(
-              preview.manifest.formatVersion === 3
-                ? preview.manifest.selection.settings
-                : preview.manifest.selection.credentials
-            ) ? (
-              <Text size="sm">
-                {t(
-                  'Settings import also replaces saved credentials, including clearing credentials that are absent from the backup.'
-                )}
-              </Text>
-            ) : null}
-          </Stack>
-        ) : null}
-      </BackupDialog>
+      {preview ? (
+        <RestoreConfirmDialog
+          opened={preview !== null}
+          fileName={preview.file.name}
+          preview={preview.detail}
+          busy={isRestoring}
+          onCancel={() => setPreview(null)}
+          onConfirm={(choices) => void importBackup(choices)}
+        />
+      ) : null}
       <BackupDialog
         opened={result !== null}
         onClose={() => setResult(null)}

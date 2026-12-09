@@ -7,11 +7,13 @@ import {
   createBackupExportSource,
   createBackupImportTarget,
 } from '@chatbox/core/backup-host'
-import { importBackup } from '@chatbox/core/backup-import'
+import { importBackup, previewBackup } from '@chatbox/core/backup-import'
 import {
   type BackupProgress,
+  type BackupPreview,
   type BackupResult,
   type BackupSelection,
+  type BackupSessionDecisions,
   getBackupImportPartialResult,
 } from '@chatbox/core/backup-v3'
 import {
@@ -236,11 +238,35 @@ class RendererBackupService {
       return result
     })
   }
-  import(source: ByteSource): Promise<BackupResult> {
+  /** Read-only inspection for the confirmation screen; never writes local data. */
+  async preview(source: ByteSource): Promise<BackupPreview> {
+    const meta = platform.getSessionMetaStorage()
+    await meta.initialize()
+    const localSessionIds = new Set<string>()
+    const localSessionNames = new Map<string, string>()
+    if (meta.iterateIds)
+      for await (const id of meta.iterateIds()) {
+        localSessionIds.add(id)
+        const entry = await meta.getById(id)
+        if (entry) localSessionNames.set(id, entry.name)
+      }
+    const localGlobalKeys = new Set(await rawKV.keys())
+    return previewBackup(source, { localSessionIds, localSessionNames, localGlobalKeys })
+  }
+
+  import(
+    source: ByteSource,
+    decisions?: {
+      excludedSessionIds?: ReadonlySet<string>
+      sessionDecisions?: BackupSessionDecisions
+    }
+  ): Promise<BackupResult> {
     return this.run('import', (options, signal) =>
       importBackup({
         source,
         archiveId: options.jobId,
+        selection: decisions,
+        generateCopyId: () => uuid(),
         workspace: options.workspace,
         target: createBackupImportTarget({
           ...options,

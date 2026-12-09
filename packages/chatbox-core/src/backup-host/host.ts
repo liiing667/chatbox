@@ -67,13 +67,21 @@ export function createBackupExportSource(
 export function createBackupImportTarget(options: BackupHostOptions): BackupImportTarget {
   const { workspace, storage, rows, resources, jobId } = options
   const settledCandidates = new Set<string>()
+  const disposedCandidates = new Set<string>()
+  const stagedResources: string[] = []
+  const stagedSessions: Array<{
+    writer: SessionRowImportWriter
+    meta: { sortOrder: number; createdAt: number }
+    messageCount: number
+  }> = []
   let globals: ImportedGlobals | null = null
-  let globalsPublished = false
+  let globalsPrepared = false
   let active: SessionRowImportWriter | null = null
   let activeRecord: SessionRowRecord | null = null
   let activeMeta: { sortOrder: number; createdAt: number } | undefined
   let reportIssue: BackupImportIssueReporter | undefined
   let signal: AbortSignal | undefined
+  let committed = false
   const summary: BackupImportSummary = {
     importedSessions: 0,
     importedMessages: 0,
@@ -96,16 +104,11 @@ export function createBackupImportTarget(options: BackupHostOptions): BackupImpo
       message: `${issue.entity} ${issue.action}: ${issue.reason}`,
     })
   }
-  const publishGlobals = async () => {
+  const prepareGlobals = async () => {
     if (!globals) throw new Error('Import has not started')
-    if (globalsPublished) return
-    const values = await globals.prepare()
-    for (const [key, value] of values) {
-      throwIfAborted(signal)
-      await storage.set(key, value)
-      summary.importedGlobals++
-    }
-    globalsPublished = true
+    if (globalsPrepared) return
+    await globals.prepare()
+    globalsPrepared = true
   }
   const finishSession = async (projections?: BackupImportProjections) => {
     if (projections && projections.sessionId !== activeRecord?.id)
@@ -123,28 +126,37 @@ export function createBackupImportTarget(options: BackupHostOptions): BackupImpo
       })
       await active.dispose()
       settledCandidates.add(active.candidateId)
+      disposedCandidates.add(active.candidateId)
     } else {
-      throwIfAborted(signal)
-      await active.publish()
       settledCandidates.add(active.candidateId)
-      summary.importedSessions++
-      summary.importedMessages += prepared?.messageCount ?? activeMessages
-      const record = active.record
-      try {
-        await options.metadata.createMany([
-          createSessionMetaRecord(record, activeMeta?.sortOrder ?? -Date.now(), activeMeta?.createdAt ?? Date.now()),
-        ])
-      } catch (error) {
-        const message =
-          'Conversation data was saved, but its list could not be updated. Use Recover Conversation List in settings.'
-        reportIssue?.({ code: 'session-projection', objectId: record.id, sessionId: record.id, message })
-        throw new AggregateError([error], message)
-      }
+      // Keep the prepared candidate invisible until the whole archive validates and commit() runs.
+      stagedSessions.push({
+        writer: active,
+        meta: activeMeta ?? { sortOrder: -Date.now(), createdAt: Date.now() },
+        messageCount: prepared?.messageCount ?? activeMessages,
+      })
     }
     activeMessages = activeThreads = skippedThreads = 0
     active = null
     activeRecord = null
     activeMeta = undefined
+  }
+  const publishSession = async (entry: (typeof stagedSessions)[number]) => {
+    throwIfAborted(signal)
+    await entry.writer.publish()
+    settledCandidates.add(entry.writer.candidateId)
+    await workspace.delete?.(CANDIDATES, entry.writer.record.id)
+    summary.importedSessions++
+    const record = entry.writer.record
+    summary.importedMessages += entry.messageCount
+    try {
+      await options.metadata.createMany([createSessionMetaRecord(record, entry.meta.sortOrder, entry.meta.createdAt)])
+    } catch (error) {
+      const message =
+        'Conversation data was saved, but its list could not be updated. Use Recover Conversation List in settings.'
+      reportIssue?.({ code: 'session-projection', objectId: record.id, sessionId: record.id, message })
+      throw new AggregateError([error], message)
+    }
   }
   return {
     async begin(manifest, onIssue, abortSignal, context) {
@@ -164,7 +176,7 @@ export function createBackupImportTarget(options: BackupHostOptions): BackupImpo
       for (const entry of records) {
         throwIfAborted(signal)
         if (entry.type === 'global') {
-          if (active || !globals || globalsPublished) throw new Error('Global records must precede conversations')
+          if (active || !globals || globalsPrepared) throw new Error('Global records must precede conversations')
           if (!globals.append(entry)) {
             summary.skippedRecords++
             summary.settingsSkipped = true
@@ -177,7 +189,7 @@ export function createBackupImportTarget(options: BackupHostOptions): BackupImpo
         } else if (entry.type === 'session') {
           await flush()
           await finishSession()
-          await publishGlobals()
+          await prepareGlobals()
           const record: SessionRowRecord = {
             ...entry.session,
             storageFormat: 'rows',
@@ -242,7 +254,8 @@ export function createBackupImportTarget(options: BackupHostOptions): BackupImpo
           if (closed) return
           await candidate.close()
           throwIfAborted(signal)
-          await resources.publish(jobId, resource.resourceId)
+          // The finished file stays in the job's candidate area until commit().
+          stagedResources.push(resource.resourceId)
           closed = true
           summary.importedResources++
         },
@@ -250,10 +263,30 @@ export function createBackupImportTarget(options: BackupHostOptions): BackupImpo
     },
     async prepare(projections) {
       await finishSession(projections)
-      await publishGlobals()
+      await prepareGlobals()
       return { ...summary }
     },
+    async commit() {
+      if (committed) return
+      throwIfAborted(signal)
+      if (!globalsPrepared) await prepareGlobals()
+      const values = globals ? await globals.prepare() : new Map<string, unknown>()
+      // Globals, resources and rows all publish only after the archive fully validated.
+      for (const [key, value] of values) {
+        throwIfAborted(signal)
+        await storage.set(key, value)
+      }
+      summary.importedGlobals = values.size
+      for (const key of stagedResources) {
+        throwIfAborted(signal)
+        await resources.publish(jobId, key)
+      }
+      for (const entry of stagedSessions) await publishSession(entry)
+      committed = true
+    },
     getSummary: () => ({ ...summary }),
-    cleanup: () => cleanupCandidates(options, settledCandidates),
+    // Before a successful commit every candidate is still temporary and must be removed,
+    // including fully prepared ones; explicitly disposed candidates no longer exist.
+    cleanup: () => cleanupCandidates(options, committed ? settledCandidates : disposedCandidates),
   }
 }
